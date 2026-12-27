@@ -38,7 +38,9 @@ namespace talay::Library
    *
    * Concrete Image Library Class (Repository)
    *
-   * Keeps every library entry cached in memory and writes each mutation
+   * Caches every library entry in memory from the first call that needs the
+   * whole collection; until then single-path calls go straight to the store,
+   * so opening an image never loads the library. Each mutation is written
    * through the injected ILibraryStore (Dependency Inversion: the storage
    * engine arrives via the constructor and is never named here). Queries
    * compile the given LibraryFilter into a specification chain and run it
@@ -80,6 +82,8 @@ namespace talay::Library
          bool setFavorite(const std::wstring& filePath, bool favorite) override;
          bool removePaths(const std::vector<std::wstring>& filePaths) override;
          bool clear(void) override;
+
+         std::optional<bool> favoriteMark(const std::wstring& filePath) const override;
 
          bool contains(const std::wstring& filePath) const override;
          bool isFavorite(const std::wstring& filePath) const override;

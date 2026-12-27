@@ -29,6 +29,10 @@ SOFTWARE.
 #include "framework/Core/Object/ObjectIdentity.hpp"
 #include "framework/System/Windows/windows.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -40,9 +44,46 @@ namespace
    // A send right after a failed claim may race the winner still creating its
    // window (Explorer spawns every selected file's process at once), so the
    // sender retries for up to two seconds before giving up.
-   constexpr int   k_sendAttempts     {40};
-   constexpr DWORD k_sendRetryDelayMs {50};
-   constexpr UINT  k_sendTimeoutMs    {3000};
+   constexpr auto        k_sendWindow      {std::chrono::seconds {2}};
+   constexpr DWORD       k_sendRetryMs     {50};
+   constexpr std::size_t k_maxPayloadBytes {1024 * 1024};
+
+   struct HandleCloser
+   {
+      void operator()(void* handle) const noexcept
+      {
+         if (handle)
+            CloseHandle(handle);
+      }
+   };
+
+   using UniqueHandle = std::unique_ptr<void, HandleCloser>;
+
+   UniqueHandle makeOwnershipMutex(const std::wstring& channelName)
+   {
+      HANDLE handle {CreateMutexW(nullptr, TRUE, (L"Local\\" + channelName).c_str())};
+      const DWORD error {GetLastError()};
+      UniqueHandle mutex {handle};
+      if (error == ERROR_ALREADY_EXISTS)
+         return {};
+
+      return mutex;
+   }
+
+   std::optional<DWORD> payloadByteCount(const std::wstring& payload)
+   {
+      if (payload.empty() || payload.size() > k_maxPayloadBytes / sizeof(wchar_t))
+         return std::nullopt;
+
+      return static_cast<DWORD>(payload.size() * sizeof(wchar_t));
+   }
+
+   DWORD remainingMilliseconds(std::chrono::steady_clock::time_point deadline)
+   {
+      const auto remaining {deadline - std::chrono::steady_clock::now()};
+      const auto milliseconds {std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count()};
+      return milliseconds > 0 ? static_cast<DWORD>(milliseconds) : 0;
+   }
 
    // One window class per channel, derived from its name, so unrelated
    // channels can never receive each other's payloads.
@@ -59,8 +100,8 @@ struct OInstanceChannel::Impl
 {
    ObjectIdentity m_identity {L"InstanceChannelObject"};
 
-   HANDLE m_mutex  {nullptr};
-   HWND   m_window {nullptr};
+   UniqueHandle m_mutex;
+   HWND         m_window {nullptr};
 
    ChannelMessageCallback m_onMessage;
 
@@ -74,26 +115,21 @@ struct OInstanceChannel::Impl
    {
       if (m_window)
          DestroyWindow(m_window);
-
-      if (m_mutex)
-         CloseHandle(m_mutex);
    }
 
    // The named mutex is the election: whoever creates it first owns the
    // channel; everyone else sees ERROR_ALREADY_EXISTS and stays a sender.
    bool claim(const std::wstring& channelName)
    {
-      m_mutex = CreateMutexW(nullptr, TRUE, (L"Local\\" + channelName).c_str());
-      if (!m_mutex)
+      if (isOwner())
+         return true;
+
+      UniqueHandle candidate {makeOwnershipMutex(channelName)};
+      if (!candidate || !createMessageWindow(channelName))
          return false;
 
-      if (GetLastError() == ERROR_ALREADY_EXISTS) {
-         CloseHandle(m_mutex);
-         m_mutex = nullptr;
-         return false;
-      }
-
-      return createMessageWindow(channelName);
+      m_mutex = std::move(candidate);
+      return true;
    }
 
    bool isOwner(void) const
@@ -103,17 +139,39 @@ struct OInstanceChannel::Impl
 
    // Senders may or may not include a terminating null in cbData; trailing
    // nulls are trimmed so the payload arrives exactly as it was sent.
-   void deliver(const COPYDATASTRUCT& data) const
+   static bool isValid(const COPYDATASTRUCT& data)
    {
-      if (!m_onMessage)
-         return;
+      return data.lpData && data.cbData > 0
+         && data.cbData <= k_maxPayloadBytes
+         && data.cbData % sizeof(wchar_t) == 0;
+   }
 
+   static std::wstring decode(const COPYDATASTRUCT& data)
+   {
       const auto* text {static_cast<const wchar_t*>(data.lpData)};
       std::size_t length {data.cbData / sizeof(wchar_t)};
       while (length > 0 && text[length - 1] == L'\0')
          --length;
 
-      m_onMessage(std::wstring {text, text + length});
+      return {text, length};
+   }
+
+   bool deliver(const COPYDATASTRUCT& data) const noexcept
+   {
+      if (!m_onMessage || !isValid(data))
+         return false;
+
+      return invokeCallback(data);
+   }
+
+   bool invokeCallback(const COPYDATASTRUCT& data) const noexcept
+   {
+      try {
+         m_onMessage(decode(data));
+         return true;
+      } catch (...) {
+         return false;
+      }
    }
 
    static void rememberOwner(HWND window, LPARAM lParam)
@@ -126,10 +184,8 @@ struct OInstanceChannel::Impl
    static LRESULT deliverTo(HWND window, LPARAM lParam)
    {
       const auto* impl {reinterpret_cast<const Impl*>(GetWindowLongPtrW(window, GWLP_USERDATA))};
-      if (impl)
-         impl->deliver(*reinterpret_cast<const COPYDATASTRUCT*>(lParam));
-
-      return TRUE;
+      const auto* data {reinterpret_cast<const COPYDATASTRUCT*>(lParam)};
+      return impl && data && impl->deliver(*data) ? TRUE : FALSE;
    }
 
    static LRESULT CALLBACK channelProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -176,30 +232,46 @@ struct OInstanceChannel::Impl
       AllowSetForegroundWindow(processId);
    }
 
-   static bool trySend(const std::wstring& channelName, const std::wstring& payload)
+   static bool sendCopyData(HWND owner, COPYDATASTRUCT& data, DWORD timeoutMs)
    {
-      HWND owner {FindWindowExW(HWND_MESSAGE, nullptr,
-                                makeClassName(channelName).c_str(), channelName.c_str())};
+      DWORD_PTR result {};
+      const LRESULT delivered {SendMessageTimeoutW(owner, WM_COPYDATA, 0,
+         reinterpret_cast<LPARAM>(&data), SMTO_BLOCK | SMTO_ABORTIFHUNG, timeoutMs, &result)};
+      return delivered != 0 && result == TRUE;
+   }
+
+   static bool trySend(const std::wstring& channelName, const std::wstring& payload,
+                       DWORD byteCount, DWORD timeoutMs)
+   {
+      HWND owner {FindWindowExW(HWND_MESSAGE, nullptr, makeClassName(channelName).c_str(), channelName.c_str())};
       if (!owner)
          return false;
 
       grantForegroundTo(owner);
-      COPYDATASTRUCT data {0,
-                           static_cast<DWORD>(payload.size() * sizeof(wchar_t)),
-                           const_cast<wchar_t*>(payload.c_str())};
+      COPYDATASTRUCT data {0, byteCount, const_cast<wchar_t*>(payload.c_str())};
+      return sendCopyData(owner, data, timeoutMs);
+   }
 
-      DWORD_PTR result {};
-      return SendMessageTimeoutW(owner, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data),
-                                 SMTO_BLOCK, k_sendTimeoutMs, &result) != 0;
+   static void pauseUntilRetry(std::chrono::steady_clock::time_point deadline)
+   {
+      const DWORD remaining {remainingMilliseconds(deadline)};
+      if (remaining)
+         Sleep((std::min)(remaining, k_sendRetryMs));
    }
 
    static bool send(const std::wstring& channelName, const std::wstring& payload)
    {
-      for (int attempt {0}; attempt < k_sendAttempts; ++attempt) {
-         if (trySend(channelName, payload))
+      const auto byteCount {payloadByteCount(payload)};
+      if (!byteCount)
+         return false;
+
+      const auto deadline {std::chrono::steady_clock::now() + k_sendWindow};
+      while (const DWORD remaining {remainingMilliseconds(deadline)}) {
+         const DWORD timeout {(std::min)(remaining, k_sendRetryMs)};
+         if (trySend(channelName, payload, *byteCount, timeout))
             return true;
 
-         Sleep(k_sendRetryDelayMs);
+         pauseUntilRetry(deadline);
       }
 
       return false;

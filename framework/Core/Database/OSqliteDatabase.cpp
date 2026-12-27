@@ -32,6 +32,8 @@ SOFTWARE.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 using namespace anka::Core::Database;
 using anka::Core::Object::ObjectIdentity;
@@ -118,40 +120,149 @@ namespace
       return api;
    }
 
-   // The concrete IStatement: RAII over one prepared sqlite3_stmt, finalized
-   // in the destructor so no early return can leak statement memory. Borrows
-   // the owning database's function table, so it must not outlive it — which
-   // IDatabase::prepare's contract already demands.
+   // A module, connection and statement form one shared RAII ownership chain.
+   // Statements can therefore finish safely after the database facade closes.
+   struct ModuleDeleter
+   {
+      void operator()(HMODULE module) const noexcept
+      {
+         if (module)
+            FreeLibrary(module);
+      }
+   };
+
+   using ModuleHandle = std::unique_ptr<std::remove_pointer_t<HMODULE>, ModuleDeleter>;
+
+   class SqliteLibrary final
+   {
+      public:
+
+         SqliteLibrary() = default;
+
+         static std::shared_ptr<SqliteLibrary> load()
+         {
+            auto library {std::make_shared<SqliteLibrary>()};
+            return library->loadSystemModule() ? library : std::shared_ptr<SqliteLibrary> {};
+         }
+
+         const SqliteApi& api() const noexcept
+         {
+            return m_api;
+         }
+
+      private:
+
+         bool loadSystemModule()
+         {
+            m_module.reset(LoadLibraryExW(L"winsqlite3.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+            if (!m_module)
+               return false;
+
+            m_api = loadApi(m_module.get());
+            return m_api.complete();
+         }
+
+         ModuleHandle m_module {nullptr};
+         SqliteApi     m_api {};
+   };
+
+   class SqliteConnection final
+   {
+      public:
+
+         explicit SqliteConnection(std::shared_ptr<SqliteLibrary> library) :
+            m_library {std::move(library)}
+         {}
+
+         static std::shared_ptr<SqliteConnection> open(
+            std::shared_ptr<SqliteLibrary> library, const std::wstring& databasePath)
+         {
+            auto connection {std::make_shared<SqliteConnection>(std::move(library))};
+            return connection->openPath(databasePath)
+               ? connection : std::shared_ptr<SqliteConnection> {};
+         }
+
+         ~SqliteConnection() noexcept
+         {
+            if (m_database)
+               m_library->api().close(m_database);
+         }
+
+         const SqliteApi& api() const noexcept
+         {
+            return m_library->api();
+         }
+
+         sqlite3* database() const noexcept
+         {
+            return m_database;
+         }
+
+      private:
+
+         bool openPath(const std::wstring& databasePath)
+         {
+            const int result {api().open16(databasePath.c_str(), &m_database)};
+            return result == k_sqliteOk && m_database;
+         }
+
+         std::shared_ptr<SqliteLibrary> m_library;
+         sqlite3*                      m_database {nullptr};
+   };
+
+   struct StatementDeleter
+   {
+      const SqliteApi* api {nullptr};
+
+      void operator()(sqlite3_stmt* statement) const noexcept
+      {
+         if (statement && api)
+            api->finalize(statement);
+      }
+   };
+
+   using StatementHandle = std::unique_ptr<sqlite3_stmt, StatementDeleter>;
+
+   StatementHandle ownStatement(
+      const std::shared_ptr<SqliteConnection>& connection, sqlite3_stmt* statement) noexcept
+   {
+      return StatementHandle {statement, StatementDeleter {&connection->api()}};
+   }
+
+   void discardStatement(
+      const std::shared_ptr<SqliteConnection>& connection, sqlite3_stmt* statement) noexcept
+   {
+      ownStatement(connection, statement).reset();
+   }
+
    class OSqliteStatement final : public IStatement
    {
       public:
 
-         OSqliteStatement(const SqliteApi& api, sqlite3_stmt* statement) :
-            m_api       {api},
-            m_statement {statement}
+         OSqliteStatement(std::shared_ptr<SqliteConnection> connection,
+                          StatementHandle statement) :
+            m_connection {std::move(connection)},
+            m_statement  {std::move(statement)}
          {}
 
          OSqliteStatement(const OSqliteStatement& statement) = delete;
          OSqliteStatement& operator=(const OSqliteStatement& statement) = delete;
 
-         ~OSqliteStatement() noexcept override
-         {
-            m_api.finalize(m_statement);
-         }
+         ~OSqliteStatement() noexcept override = default;
 
          bool bindText(int index, const std::wstring& text) override
          {
-            return m_api.bindText16(m_statement, index, text.c_str(), -1, k_copyText) == k_sqliteOk;
+            return api().bindText16(raw(), index, text.c_str(), -1, k_copyText) == k_sqliteOk;
          }
 
          bool bindInt64(int index, std::int64_t value) override
          {
-            return m_api.bindInt64(m_statement, index, value) == k_sqliteOk;
+            return api().bindInt64(raw(), index, value) == k_sqliteOk;
          }
 
          StepResult step(void) override
          {
-            const int result {m_api.step(m_statement)};
+            const int result {api().step(raw())};
 
             if (result == k_sqliteRow)
                return StepResult::Row;
@@ -161,20 +272,77 @@ namespace
 
          std::wstring columnText(int column) const override
          {
-            const auto* text = static_cast<const wchar_t*>(m_api.columnText16(m_statement, column));
+            const auto* text = static_cast<const wchar_t*>(api().columnText16(raw(), column));
             return text ? text : L"";
          }
 
          std::int64_t columnInt64(int column) const override
          {
-            return m_api.columnInt64(m_statement, column);
+            return api().columnInt64(raw(), column);
          }
 
       private:
 
-         const SqliteApi& m_api;
-         sqlite3_stmt*    m_statement;
+         const SqliteApi& api() const noexcept
+         {
+            return m_connection->api();
+         }
+
+         sqlite3_stmt* raw() const noexcept
+         {
+            return m_statement.get();
+         }
+
+         std::shared_ptr<SqliteConnection> m_connection;
+         StatementHandle                  m_statement;
    };
+
+   sqlite3_stmt* prepareRaw(const std::shared_ptr<SqliteConnection>& connection, const std::wstring& sql)
+   {
+      sqlite3_stmt* statement {nullptr};
+      const int result {connection->api().prepare16(
+         connection->database(), sql.c_str(), -1, &statement, nullptr)};
+      if (result == k_sqliteOk)
+         return statement;
+
+      discardStatement(connection, statement);
+      return nullptr;
+   }
+
+   bool rejectPrepared(const std::shared_ptr<SqliteConnection>& connection,
+                       sqlite3_stmt*& statement) noexcept
+   {
+      discardStatement(connection, statement);
+      statement = nullptr;
+      return false;
+   }
+
+   bool prepareNext(const std::shared_ptr<SqliteConnection>& connection, const void*& cursor, sqlite3_stmt*& statement)
+   {
+      const void* tail {nullptr};
+      const int result {connection->api().prepare16(
+         connection->database(), cursor, -1, &statement, &tail)};
+      if (result != k_sqliteOk)
+         return rejectPrepared(connection, statement);
+
+      cursor = tail;
+      return true;
+   }
+
+   bool executePrepared(const std::shared_ptr<SqliteConnection>& connection,
+                        sqlite3_stmt* statement)
+   {
+      auto owned {ownStatement(connection, statement)};
+      OSqliteStatement prepared {connection, std::move(owned)};
+      return prepared.step() != StepResult::Error;
+   }
+
+   std::unique_ptr<IStatement> makeStatement(
+      const std::shared_ptr<SqliteConnection>& connection, sqlite3_stmt* statement)
+   {
+      auto owned {ownStatement(connection, statement)};
+      return std::make_unique<OSqliteStatement>(connection, std::move(owned));
+   }
 }
 
 
@@ -185,71 +353,45 @@ struct OSqliteDatabase::Impl
 {
    ObjectIdentity m_identity {L"SqliteDatabaseObject"};
 
-   HMODULE   m_module   {nullptr};
-   SqliteApi m_api      {};
-   sqlite3*  m_database {nullptr};
-
-   ~Impl() noexcept
-   {
-      close();
-      unloadModule();
-   }
+   std::shared_ptr<SqliteLibrary>    m_library;
+   std::shared_ptr<SqliteConnection> m_connection;
 
    void close(void)
    {
-      if (m_database) {
-         m_api.close(m_database);
-         m_database = nullptr;
-      }
+      m_connection.reset();
    }
 
-   void unloadModule(void)
+   std::shared_ptr<SqliteLibrary> loadLibrary()
    {
-      if (m_module) {
-         FreeLibrary(m_module);
-         m_module = nullptr;
-      }
-   }
+      if (!m_library)
+         m_library = SqliteLibrary::load();
 
-   // Bind the Windows-shipped SQLite once; LOAD_LIBRARY_SEARCH_SYSTEM32 pins
-   // the lookup to System32 so no local DLL can shadow it.
-   bool loadModule(void)
-   {
-      if (m_module)
-         return m_api.complete();
-
-      m_module = LoadLibraryExW(L"winsqlite3.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-      if (!m_module)
-         return false;
-
-      m_api = loadApi(m_module);
-      return m_api.complete();
+      return m_library;
    }
 
    bool open(const std::wstring& databasePath)
    {
-      if (!loadModule())
-         return false;
-
       close();
-      if (m_api.open16(databasePath.c_str(), &m_database) != k_sqliteOk) {
-         close();
-         return false;
-      }
 
-      return true;
+      const auto library {loadLibrary()};
+      if (!library)
+         return false;
+
+      m_connection = SqliteConnection::open(library, databasePath);
+      return static_cast<bool>(m_connection);
    }
 
    std::unique_ptr<IStatement> prepare(const std::wstring& sql)
    {
-      if (!m_database)
+      const auto connection {m_connection};
+      if (!connection)
          return nullptr;
 
-      sqlite3_stmt* raw {nullptr};
-      if (m_api.prepare16(m_database, sql.c_str(), -1, &raw, nullptr) != k_sqliteOk || !raw)
+      sqlite3_stmt* raw {prepareRaw(connection, sql)};
+      if (!raw)
          return nullptr;
 
-      return std::make_unique<OSqliteStatement>(m_api, raw);
+      return makeStatement(connection, raw);
    }
 
    bool execute(const std::wstring& sql)
@@ -262,40 +404,36 @@ struct OSqliteDatabase::Impl
    // result, and advance 'cursor' past it. Trailing whitespace after the last
    // ';' prepares to a null statement — reported as a clean end via
    // 'finished', not as an error.
-   bool runStatementAt(const void*& cursor, bool& finished)
+   bool runStatementAt(const std::shared_ptr<SqliteConnection>& connection,
+                       const void*& cursor, bool& finished)
    {
       sqlite3_stmt* raw {nullptr};
-      const void* tail {nullptr};
-      if (m_api.prepare16(m_database, cursor, -1, &raw, &tail) != k_sqliteOk)
+      if (!prepareNext(connection, cursor, raw))
          return false;
 
-      cursor   = tail;
       finished = (raw == nullptr);
-      if (finished)
-         return true;
+      return finished || executePrepared(connection, raw);
+   }
 
-      OSqliteStatement statement {m_api, raw};
-      return statement.step() != StepResult::Error;
+   bool replay(const std::shared_ptr<SqliteConnection>& connection, const void* cursor)
+   {
+      bool finished {false};
+      while (!finished && runStatementAt(connection, cursor, finished)) {}
+      return finished;
    }
 
    bool runScript(const std::wstring& script)
    {
-      if (!m_database)
+      const auto connection {m_connection};
+      if (!connection)
          return false;
 
-      const void* cursor {script.c_str()};
-      bool finished {false};
-      while (!finished) {
-         if (!runStatementAt(cursor, finished))
-            return false;
-      }
-
-      return true;
+      return replay(connection, script.c_str());
    }
 
    std::int64_t lastInsertId(void) const
    {
-      return m_database ? m_api.lastRowId(m_database) : 0;
+      return m_connection ? m_connection->api().lastRowId(m_connection->database()) : 0;
    }
 };
 

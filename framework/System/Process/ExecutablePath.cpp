@@ -28,13 +28,58 @@ SOFTWARE.
 #include "ExecutablePath.hpp"
 #include "framework/System/Windows/windows.hpp"
 
+#include <cstddef>
+#include <string>
+#include <utility>
+
+namespace
+{
+   constexpr std::size_t k_initialPathCapacity {MAX_PATH};
+   constexpr std::size_t k_maxPathCapacity {32'768};
+
+   enum class PathReadResult
+   {
+      Complete,
+      TooSmall,
+      Failed
+   };
+
+   PathReadResult readExecutablePath(std::wstring& buffer)
+   {
+      const DWORD length {GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()))};
+      if (length == 0)
+         return PathReadResult::Failed;
+
+      if (length == buffer.size())
+         return PathReadResult::TooSmall;
+
+      buffer.resize(length);
+      return PathReadResult::Complete;
+   }
+
+   bool growPathBuffer(std::wstring& buffer)
+   {
+      if (buffer.size() >= k_maxPathCapacity)
+         return false;
+
+      const std::size_t doubled {buffer.size() * 2};
+      buffer.resize(doubled < k_maxPathCapacity ? doubled : k_maxPathCapacity);
+      return true;
+   }
+}
+
 // -----------------------------------------------------------------------------
 std::filesystem::path anka::System::Process::executablePath(void)
 {
-   wchar_t buffer[MAX_PATH] {};
-   GetModuleFileNameW(nullptr, buffer, MAX_PATH);
+   std::wstring buffer(k_initialPathCapacity, L'\0');
+   PathReadResult result;
 
-   return std::filesystem::path {buffer};
+   do {
+      result = readExecutablePath(buffer);
+   } while (result == PathReadResult::TooSmall && growPathBuffer(buffer));
+
+   return result == PathReadResult::Complete
+      ? std::filesystem::path {std::move(buffer)} : std::filesystem::path {};
 }
 // -----------------------------------------------------------------------------
 std::filesystem::path anka::System::Process::executableDirectory(void)

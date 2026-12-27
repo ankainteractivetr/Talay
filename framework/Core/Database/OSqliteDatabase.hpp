@@ -29,7 +29,9 @@ SOFTWARE.
 
 #include "IDatabase.hpp"
 
+#include <cstdint>
 #include <memory>
+#include <string>
 
 namespace anka::Core::Database
 {

@@ -113,20 +113,32 @@ namespace winrt::Talay::implementation
    void ConversionWindow::configure(std::vector<std::wstring> const& sourcePaths, HWND owner,
                                     std::vector<std::wstring> const& supportedFormats)
    {
-      m_sourcePaths      = sourcePaths;
-      m_supportedFormats = supportedFormats;
-      m_owner            = owner;
-
-      if (m_owner) {
-         ::SetWindowLongPtrW(getHWND(), GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(m_owner));
-      }
-
+      BindConfiguration(sourcePaths, owner, supportedFormats);
+      AttachToOwner();
       BuildFormatList();
       LoadPreferences();
       PrefillFromSource();
       RefreshSourceSummary();
       CenterOnOwner();
       DisableOwner(true);
+   }
+
+   void ConversionWindow::BindConfiguration(
+      std::vector<std::wstring> const& sourcePaths,
+      HWND owner,
+      std::vector<std::wstring> const& supportedFormats)
+   {
+      m_sourcePaths = sourcePaths;
+      m_supportedFormats = supportedFormats;
+      m_owner = owner;
+   }
+
+   void ConversionWindow::AttachToOwner()
+   {
+      if (!m_owner)
+         return;
+
+      ::SetWindowLongPtrW(getHWND(), GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(m_owner));
    }
 
    void ConversionWindow::appendSources(std::vector<std::wstring> const& sourcePaths)

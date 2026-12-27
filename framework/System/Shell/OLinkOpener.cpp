@@ -31,6 +31,8 @@ SOFTWARE.
 
 #include <shellapi.h>
 
+#include <string_view>
+
 #pragma comment(lib, "Shell32.lib")
 
 using namespace anka::Core::Object;
@@ -38,11 +40,22 @@ using namespace anka::System::Shell;
 
 namespace
 {
+   bool startsWithIgnoreCase(std::wstring_view text, std::wstring_view prefix)
+   {
+      if (text.size() < prefix.size()) {
+         return false;
+      }
+
+      return CompareStringOrdinal(text.data(), static_cast<int>(prefix.size()),
+                                  prefix.data(), static_cast<int>(prefix.size()), TRUE)
+          == CSTR_EQUAL;
+   }
+
    // The whitelist that keeps openWebLink a browser call and nothing more:
    // anything not explicitly http(s) is refused before it reaches the shell.
    bool isWebAddress(const std::wstring& url)
    {
-      return url.starts_with(L"http://") || url.starts_with(L"https://");
+      return startsWithIgnoreCase(url, L"http://") || startsWithIgnoreCase(url, L"https://");
    }
 
    // ShellExecuteW reports success as a pseudo-handle value above 32; the

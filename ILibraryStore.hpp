@@ -31,6 +31,7 @@ SOFTWARE.
 #include "framework/Core/Object/IObject.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -39,8 +40,8 @@ namespace talay::Library::Store
    /*
    * Abstract Library Store Interface
    *
-   * Pure persistence for library entries: open a database file once, load
-   * everything, and write through single-row mutations. The store knows
+   * Pure persistence for library entries: open a database file once, look up
+   * one row or load everything, and write through single-row mutations. The store knows
    * nothing about filtering or the GUI — querying happens in memory above it
    * (Dependency Inversion: the repository owns this seam, so the SQL engine
    * behind it can be swapped without touching anything else).
@@ -59,6 +60,10 @@ namespace talay::Library::Store
          virtual bool open(const std::wstring& databasePath) = 0;
 
          virtual std::vector<LibraryEntry> loadAll(void) = 0;
+
+         // One indexed lookup: the favorite mark of the entry at 'filePath',
+         // or nullopt when there is no such entry.
+         virtual std::optional<bool> favoriteMark(const std::wstring& filePath) = 0;
 
          // Persist a new entry; returns its database id, 0 on failure.
          virtual std::int64_t insert(const LibraryEntry& entry) = 0;

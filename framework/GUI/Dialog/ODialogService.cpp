@@ -29,6 +29,7 @@ SOFTWARE.
 #include "ODialogService.hpp"
 
 #include <winrt/Windows.UI.h>
+#include <wil/resource.h>
 
 using namespace anka::Core::Object;
 using namespace anka::GUI::Dialog;
@@ -197,10 +198,17 @@ struct ODialogService::Impl
                      const DialogCallback& onAccept, const DialogCallback& onReject)
    {
       if (result == ContentDialogResult::Primary) {
-         if (onAccept) onAccept();
+         invoke(onAccept);
          return;
       }
-      if (onReject) onReject();
+
+      invoke(onReject);
+   }
+
+   static void invoke(const DialogCallback& callback)
+   {
+      if (callback)
+         callback();
    }
 
    // Replace any open dialog with 'dialog' and hand back how the user closed
@@ -210,10 +218,11 @@ struct ODialogService::Impl
       if (m_active) m_active.Hide();
       m_active = dialog;
 
-      const ContentDialogResult result {co_await dialog.ShowAsync()};
-
-      if (m_active == dialog) m_active = nullptr;
-      co_return result;
+      const auto clearActive {wil::scope_exit([this, dialog] {
+         if (m_active == dialog)
+            m_active = nullptr;
+      })};
+      co_return co_await dialog.ShowAsync();
    }
 
    // The whole show: build, replace any open dialog, await the user, route the
@@ -222,11 +231,15 @@ struct ODialogService::Impl
    fire_and_forget present(DialogRequest request, hstring acceptText, hstring rejectText,
                            DialogCallback onAccept, DialogCallback onReject)
    {
-      ContentDialog dialog {makeDialog(request)};
-      configureButtons(dialog, acceptText, rejectText);
+      try {
+         ContentDialog dialog {makeDialog(request)};
+         configureButtons(dialog, acceptText, rejectText);
 
-      const ContentDialogResult result {co_await showExclusive(dialog)};
-      route(result, onAccept, onReject);
+         const ContentDialogResult result {co_await showExclusive(dialog)};
+         route(result, onAccept, onReject);
+      } catch (...) {
+         co_return;
+      }
    }
 
    static void configureChoiceButtons(const ContentDialog& dialog, const DialogChoice& choice)
@@ -242,16 +255,16 @@ struct ODialogService::Impl
                            const DialogCallback& onSecondary, const DialogCallback& onDismissed)
    {
       if (result == ContentDialogResult::Primary) {
-         if (onPrimary) onPrimary();
+         invoke(onPrimary);
          return;
       }
 
       if (result == ContentDialogResult::Secondary) {
-         if (onSecondary) onSecondary();
+         invoke(onSecondary);
          return;
       }
 
-      if (onDismissed) onDismissed();
+      invoke(onDismissed);
    }
 
    // The three-button counterpart of present(), same lifetime reasoning.
@@ -259,11 +272,15 @@ struct ODialogService::Impl
                                  DialogCallback onPrimary, DialogCallback onSecondary,
                                  DialogCallback onDismissed)
    {
-      ContentDialog dialog {makeDialog(request)};
-      configureChoiceButtons(dialog, choice);
+      try {
+         ContentDialog dialog {makeDialog(request)};
+         configureChoiceButtons(dialog, choice);
 
-      const ContentDialogResult result {co_await showExclusive(dialog)};
-      routeChoice(result, onPrimary, onSecondary, onDismissed);
+         const ContentDialogResult result {co_await showExclusive(dialog)};
+         routeChoice(result, onPrimary, onSecondary, onDismissed);
+      } catch (...) {
+         co_return;
+      }
    }
 
    void showMessage(const DialogRequest& request, const DialogCallback& onOk)

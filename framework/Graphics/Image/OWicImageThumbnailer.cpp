@@ -34,11 +34,13 @@ SOFTWARE.
 #include <winrt/base.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "ole32.lib") // CoCreateInstance
@@ -59,6 +61,62 @@ namespace
 		UINT width  {0};
 		UINT height {0};
 	};
+
+	struct PixelLayout
+	{
+		UINT stride {0};
+		UINT bytes  {0};
+	};
+
+	struct DecodedLayout
+	{
+		Extent extent;
+		UINT   bytes {0};
+	};
+
+	bool valid(Extent extent)
+	{
+		return extent.width != 0 && extent.height != 0;
+	}
+
+	bool same(Extent left, Extent right)
+	{
+		return left.width == right.width && left.height == right.height;
+	}
+
+	std::optional<Extent> extentOf(IWICBitmapSource* source)
+	{
+		Extent extent;
+		if (!source || FAILED(source->GetSize(&extent.width, &extent.height)) || !valid(extent))
+			return std::nullopt;
+
+		return extent;
+	}
+
+	std::optional<PixelLayout> pixelLayout(Extent extent)
+	{
+		constexpr UINT k_max {(std::numeric_limits<UINT>::max)()};
+		if (!valid(extent) || extent.width > k_max / k_bytesPerPixel)
+			return std::nullopt;
+
+		const UINT stride {extent.width * k_bytesPerPixel};
+		const std::uint64_t bytes {static_cast<std::uint64_t>(stride) * extent.height};
+		return bytes <= k_max ? std::optional<PixelLayout>{PixelLayout {stride, static_cast<UINT>(bytes)}} : std::nullopt;
+	}
+
+	std::optional<DecodedLayout> decodedLayout(const DecodedImage& image)
+	{
+		if (image.empty() || image.byteCount() > (std::numeric_limits<UINT>::max)())
+			return std::nullopt;
+
+		return DecodedLayout {{image.width(), image.height()},
+		                      static_cast<UINT>(image.byteCount())};
+	}
+
+	BYTE* wicBytes(const DecodedImage& image) noexcept
+	{
+		return reinterpret_cast<BYTE*>(const_cast<std::byte*>(image.bytes().data()));
+	}
 
 	winrt::com_ptr<IWICImagingFactory> createFactory(void)
 	{
@@ -87,33 +145,56 @@ namespace
 
 	// The largest size that fits within a 'maxEdge' square while keeping the aspect
 	// ratio; images already small enough are left at their own size (no upscaling).
+	UINT scaledSide(UINT side, UINT longest, UINT maxEdge)
+	{
+		const std::uint64_t numerator {static_cast<std::uint64_t>(side) * maxEdge + longest / 2};
+		return (std::max)(1u, static_cast<UINT>(numerator / longest));
+	}
+
+	Extent scaledExtent(Extent source, std::uint32_t maxEdge)
+	{
+		const UINT longest {(std::max)(source.width, source.height)};
+		return {scaledSide(source.width, longest, maxEdge),
+		        scaledSide(source.height, longest, maxEdge)};
+	}
+
 	Extent fitWithin(Extent source, std::uint32_t maxEdge)
 	{
-		const UINT longest = (std::max)(source.width, source.height);
-		if (longest == 0 || longest <= maxEdge) {
-			return source;
-		}
+		if (!valid(source) || maxEdge == 0)
+			return {};
 
-		const double scale = static_cast<double>(maxEdge) / longest;
-		return { (std::max)(1u, static_cast<UINT>(std::lround(source.width * scale))),
-		         (std::max)(1u, static_cast<UINT>(std::lround(source.height * scale))) };
+		const UINT longest {(std::max)(source.width, source.height)};
+		return longest <= maxEdge ? source : scaledExtent(source, maxEdge);
 	}
 
 	// The frame itself when no scaling is needed, otherwise a Fant-resampled scaler
 	// over it — either way an IWICBitmapSource the converter can consume uniformly.
-	winrt::com_ptr<IWICBitmapSource> scaleToFit(IWICImagingFactory* factory,
-	                                            const winrt::com_ptr<IWICBitmapFrameDecode>& frame, Extent target)
+	winrt::com_ptr<IWICBitmapSource> share(IWICBitmapSource* source)
 	{
-		Extent actual;
-		frame->GetSize(&actual.width, &actual.height);
-		if (target.width == actual.width && target.height == actual.height) {
-			return frame.as<IWICBitmapSource>();
-		}
+		winrt::com_ptr<IWICBitmapSource> shared;
+		shared.copy_from(source);
+		return shared;
+	}
 
+	winrt::com_ptr<IWICBitmapSource> scaledSource(IWICImagingFactory* factory,
+	                                               IWICBitmapSource* source, Extent target)
+	{
 		winrt::com_ptr<IWICBitmapScaler> scaler;
-		factory->CreateBitmapScaler(scaler.put());
-		scaler->Initialize(frame.get(), target.width, target.height, WICBitmapInterpolationModeFant);
+		if (FAILED(factory->CreateBitmapScaler(scaler.put()))
+			|| FAILED(scaler->Initialize(source, target.width, target.height, WICBitmapInterpolationModeFant)))
+			return nullptr;
+
 		return scaler.as<IWICBitmapSource>();
+	}
+
+	winrt::com_ptr<IWICBitmapSource> scaleToFit(IWICImagingFactory* factory,
+	                                            IWICBitmapSource* source, Extent target)
+	{
+		const auto actual {extentOf(source)};
+		if (!factory || !actual || !valid(target))
+			return nullptr;
+
+		return same(*actual, target) ? share(source) : scaledSource(factory, source, target);
 	}
 
 	// Normalise to premultiplied BGRA, the one layout the rest of the pipeline (and
@@ -121,47 +202,85 @@ namespace
 	winrt::com_ptr<IWICBitmapSource> toPremultipliedBgra(IWICImagingFactory* factory, IWICBitmapSource* source)
 	{
 		winrt::com_ptr<IWICFormatConverter> converter;
-		if (FAILED(factory->CreateFormatConverter(converter.put()))) {
+		if (!factory || !source || FAILED(factory->CreateFormatConverter(converter.put())))
 			return nullptr;
-		}
 
-		converter->Initialize(source, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
-		                       nullptr, 0.0, WICBitmapPaletteTypeCustom);
+		if (FAILED(converter->Initialize(source, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+		                                 nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+			return nullptr;
+
 		return converter.as<IWICBitmapSource>();
 	}
 
 	DecodedImage copyOut(IWICBitmapSource* source)
 	{
-		Extent size;
-		if (FAILED(source->GetSize(&size.width, &size.height)) || size.width == 0 || size.height == 0) {
+		const auto extent {extentOf(source)};
+		const auto layout {extent ? pixelLayout(*extent) : std::nullopt};
+		if (!layout)
 			return {};
-		}
 
-		const std::uint32_t stride = size.width * k_bytesPerPixel;
-		std::vector<std::byte> pixels(static_cast<std::size_t>(stride) * size.height);
-		if (FAILED(source->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()),
-		                              reinterpret_cast<BYTE*>(pixels.data())))) {
+		std::vector<std::byte> pixels(layout->bytes);
+		if (FAILED(source->CopyPixels(nullptr, layout->stride, layout->bytes,
+		                              reinterpret_cast<BYTE*>(pixels.data()))))
 			return {};
-		}
 
-		return DecodedImage{ std::move(pixels), size.width, size.height, stride };
+		return DecodedImage {std::move(pixels), extent->width, extent->height, layout->stride};
+	}
+
+	DecodedImage convertScaled(IWICImagingFactory* factory, IWICBitmapSource* source, Extent target)
+	{
+		const auto fitted {scaleToFit(factory, source, target)};
+		const auto bgra {fitted ? toPremultipliedBgra(factory, fitted.get()) : nullptr};
+		return bgra ? copyOut(bgra.get()) : DecodedImage {};
 	}
 
 	// Decode → scale → normalise; empty on any WIC miss so the caller can fall back.
 	DecodedImage decodeScaled(const std::wstring& path, std::uint32_t maxEdge)
 	{
+		if (maxEdge == 0)
+			return {};
+
 		const auto factory = createFactory();
 		const auto decoder = factory ? openDecoder(factory.get(), path) : nullptr;
 		const auto frame   = decoder ? firstFrame(decoder.get()) : nullptr;
-		if (!frame) {
+		const auto source  = frame ? extentOf(frame.get()) : std::nullopt;
+		if (!source)
 			return {};
-		}
 
-		Extent source;
-		frame->GetSize(&source.width, &source.height);
-		const auto fitted = scaleToFit(factory.get(), frame, fitWithin(source, maxEdge));
-		const auto bgra   = fitted ? toPremultipliedBgra(factory.get(), fitted.get()) : nullptr;
-		return bgra ? copyOut(bgra.get()) : DecodedImage{};
+		return convertScaled(factory.get(), frame.get(), fitWithin(*source, maxEdge));
+	}
+
+	winrt::com_ptr<IWICBitmap> bitmapFromMemory(IWICImagingFactory* factory, const DecodedImage& image)
+	{
+		const auto layout {decodedLayout(image)};
+		if (!factory || !layout)
+			return nullptr;
+
+		winrt::com_ptr<IWICBitmap> bitmap;
+		const HRESULT created {factory->CreateBitmapFromMemory(layout->extent.width, layout->extent.height,
+			GUID_WICPixelFormat32bppPBGRA, image.stride(), layout->bytes, wicBytes(image), bitmap.put())};
+		return SUCCEEDED(created) ? bitmap : nullptr;
+	}
+
+	DecodedImage scaleDecoded(const DecodedImage& image, Extent target)
+	{
+		const auto factory {createFactory()};
+		const auto bitmap {factory ? bitmapFromMemory(factory.get(), image) : nullptr};
+		return bitmap ? convertScaled(factory.get(), bitmap.get(), target) : DecodedImage {};
+	}
+
+	DecodedImage fallbackThumbnail(const std::wstring& path, std::uint32_t maxEdge)
+	{
+		DecodedImage image {OImageFileReader::getInstance().read(path)};
+		const auto layout {decodedLayout(image)};
+		if (!layout)
+			return {};
+
+		const Extent target {fitWithin(layout->extent, maxEdge)};
+		if (same(layout->extent, target))
+			return image;
+
+		return scaleDecoded(image, target);
 	}
 }
 
@@ -192,8 +311,14 @@ struct OWicImageThumbnailer::Impl
 	// reel still shows formats only FreeImage can open (the RAW family, ...).
 	DecodedImage thumbnail(const std::wstring& path, std::uint32_t maxEdge) const
 	{
-		DecodedImage scaled = decodeScaled(path, maxEdge);
-		return scaled.empty() ? OImageFileReader::getInstance().read(path) : scaled;
+		if (maxEdge == 0)
+			return {};
+
+		DecodedImage scaled {decodeScaled(path, maxEdge)};
+		if (!scaled.empty())
+			return scaled;
+
+		return fallbackThumbnail(path, maxEdge);
 	}
 };
 

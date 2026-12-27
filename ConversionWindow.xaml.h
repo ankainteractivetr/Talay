@@ -60,6 +60,10 @@ namespace winrt::Talay::implementation
         static constexpr int k_windowHeight {500};
 
         // Construction / configuration helpers (keep each method a thin step).
+        void BindConfiguration(std::vector<std::wstring> const& sourcePaths,
+                               HWND owner,
+                               std::vector<std::wstring> const& supportedFormats);
+        void AttachToOwner();
         void ConfigureTitleBar();
         void ConfigurePresenter();
         void BuildFormatList();

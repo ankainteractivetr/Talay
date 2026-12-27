@@ -30,9 +30,13 @@ SOFTWARE.
 
 #include <fstream>
 #include <filesystem>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 using namespace anka::Core::File;
 using namespace anka::Core::Object;
@@ -86,7 +90,7 @@ struct OFile::Impl
 		m_fileName = fileName;
 	}
 
-	const std::filesystem::path& getFilePath(void)
+	const std::filesystem::path& getFilePath(void) const
 	{
 		return m_filePath;
 	}
@@ -98,13 +102,11 @@ struct OFile::Impl
 
 	bool openFile(void)
 	{
-		if (!isFileOpen()) {
-			if (createDirectoriesIfNecessary()) {
-				openTheActualFile();
-			}
+		if (isFileOpen()) {
+			return true;
 		}
 
-		return isFileOpen();
+		return createDirectoriesIfNecessary() && openTheActualFile();
 	}
 
 	bool isFileOpen(void) const
@@ -114,21 +116,27 @@ struct OFile::Impl
 
 	bool closeFile(void)
 	{
-		if (isFileOpen()) {
-			m_file.close();
+		if (!isFileOpen()) {
+			return true;
 		}
 
-		return !isFileOpen();
+		m_file.clear();
+		m_file.close();
+		return !isFileOpen() && !m_file.fail();
 	}
 
 	bool writeToFile(const void* buffer, std::size_t size)
 	{
-		if (isFileOpen()) {
-			m_file.write(static_cast<const char*>(buffer), size);
-			return !m_file.bad();
+		if (!isFileOpen() || (buffer == nullptr && size != 0) || !fitsStreamSize(size)) {
+			return false;
 		}
 
-		return false;
+		if (size == 0) {
+			return true;
+		}
+
+		m_file.write(static_cast<const char*>(buffer), static_cast<std::streamsize>(size));
+		return m_file.good();
 	}
 
 	bool truncateFile(void)
@@ -137,9 +145,13 @@ struct OFile::Impl
 			return false;
 		}
 
-		const std::filesystem::path fullPath {m_filePath / m_fileName};
-		m_file.close();
-		m_file.open(fullPath, std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
+		const std::filesystem::path path {fullPath()};
+		if (!closeFile()) {
+			return false;
+		}
+
+		m_file.clear();
+		m_file.open(path, std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
 		return isFileOpen();
 	}
 
@@ -149,45 +161,78 @@ struct OFile::Impl
 			return {};
 		}
 
+		m_file.clear();
 		m_file.flush();
-
-		const std::filesystem::path fullPath {m_filePath / m_fileName};
-		const auto fileSize {std::filesystem::file_size(fullPath)};
-
-		if (fileSize == 0) {
+		if (!m_file) {
 			return {};
 		}
 
-		m_file.seekg(0, std::ios::beg);
+		const auto size {fileSize()};
 
-		std::vector<unsigned char> buffer(static_cast<std::size_t>(fileSize));
-		m_file.read(reinterpret_cast<char*>(buffer.data()), fileSize);
-		buffer.resize(static_cast<std::size_t>(m_file.gcount()));
-		return buffer;
+		return size ? readBytes(*size) : std::vector<unsigned char> {};
 	}
 
 	bool createDirectoriesIfNecessary(void) const
 	{
-		if (!m_filePath.empty() && !std::filesystem::exists(m_filePath)) {
-			if (!std::filesystem::create_directories(m_filePath)) {
-				return false;
-			}
+		if (m_filePath.empty()) {
+			return true;
 		}
 
-		return true;
+		std::error_code error;
+		std::filesystem::create_directories(m_filePath, error);
+		return !error && std::filesystem::is_directory(m_filePath, error);
 	}
 
 	bool openTheActualFile(void)
 	{
-		const std::filesystem::path fullPath {m_filePath / m_fileName};
-
-		if (std::filesystem::exists(fullPath)) {
-			m_file.open(fullPath, std::ios::binary | std::ios::in | std::ios::out | std::ios::ate);
-		} else {
-			m_file.open(fullPath, std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
+		m_file.clear();
+		m_file.open(fullPath(), std::ios::binary | std::ios::in | std::ios::out | std::ios::ate);
+		if (isFileOpen()) {
+			return true;
 		}
 
-		return m_file.is_open();
+		m_file.clear();
+		m_file.open(fullPath(), std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
+		return isFileOpen();
+	}
+
+	static bool fitsStreamSize(std::size_t size)
+	{
+		constexpr auto maximum {(std::numeric_limits<std::streamsize>::max)()};
+		return size <= static_cast<std::size_t>(maximum);
+	}
+
+	std::filesystem::path fullPath(void) const
+	{
+		return m_filePath / m_fileName;
+	}
+
+	std::optional<std::size_t> fileSize(void) const
+	{
+		std::error_code error;
+		const auto size {std::filesystem::file_size(fullPath(), error)};
+		if (error || size > (std::numeric_limits<std::size_t>::max)()
+			|| !std::in_range<std::streamsize>(size)) {
+			return std::nullopt;
+		}
+
+		return static_cast<std::size_t>(size);
+	}
+
+	std::vector<unsigned char> readBytes(std::size_t size)
+	{
+		if (size == 0) {
+			return {};
+		}
+
+		std::vector<unsigned char> buffer(size);
+		m_file.seekg(0, std::ios::beg);
+		m_file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(size));
+		if (m_file.gcount() != static_cast<std::streamsize>(size)) {
+			return {};
+		}
+
+		return buffer;
 	}
 };
 

@@ -49,29 +49,38 @@ namespace anka::Graphics::Image
 
 			static constexpr std::uint32_t k_loopForever = 0;
 
-			ImageSequence() = default;
+			ImageSequence() noexcept = default;
 
 			void addFrame(ImageFrame frame)
 			{
-				m_frames.push_back(std::move(frame));
+				tryAddFrame(std::move(frame));
 			}
 
-			void setLoopCount(std::uint32_t loopCount)
+			bool tryAddFrame(ImageFrame frame)
+			{
+				if (!accepts(frame))
+					return false;
+
+				m_frames.push_back(std::move(frame));
+				return true;
+			}
+
+			void setLoopCount(std::uint32_t loopCount) noexcept
 			{
 				m_loopCount = loopCount;
 			}
 
-			bool empty(void) const
+			bool empty(void) const noexcept
 			{
 				return m_frames.empty();
 			}
 
-			std::size_t frameCount(void) const
+			std::size_t frameCount(void) const noexcept
 			{
 				return m_frames.size();
 			}
 
-			bool isAnimated(void) const
+			bool isAnimated(void) const noexcept
 			{
 				return m_frames.size() > 1;
 			}
@@ -81,12 +90,22 @@ namespace anka::Graphics::Image
 				return m_frames.at(index);
 			}
 
-			std::uint32_t loopCount(void) const
+			std::uint32_t loopCount(void) const noexcept
 			{
 				return m_loopCount;
 			}
 
 		private:
+
+			bool accepts(const ImageFrame& frame) const noexcept
+			{
+				if (frame.empty() || m_frames.empty())
+					return !frame.empty();
+
+				const auto& expected {m_frames.front().image()};
+				return frame.image().width() == expected.width()
+					&& frame.image().height() == expected.height();
+			}
 
 			std::vector<ImageFrame> m_frames;
 			std::uint32_t           m_loopCount {k_loopForever};

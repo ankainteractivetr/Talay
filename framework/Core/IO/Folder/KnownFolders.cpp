@@ -43,10 +43,11 @@ namespace
    std::filesystem::path resolve(REFKNOWNFOLDERID folderId)
    {
       PWSTR raw {nullptr};
-      if (FAILED(SHGetKnownFolderPath(folderId, KF_FLAG_DEFAULT, nullptr, &raw)))
+      const HRESULT status {SHGetKnownFolderPath(folderId, KF_FLAG_DEFAULT, nullptr, &raw)};
+      const CoString owned {raw, &CoTaskMemFree};
+      if (FAILED(status) || !owned)
          return {};
 
-      const CoString owned {raw, &CoTaskMemFree};
       return std::filesystem::path {owned.get()};
    }
 }
@@ -65,6 +66,9 @@ std::filesystem::path anka::Core::IO::KnownFolders::localAppData(void)
 std::filesystem::path anka::Core::IO::KnownFolders::applicationData(
    const std::wstring& application)
 {
+   if (application.empty())
+      return {};
+
    const auto root = localAppData();
    if (root.empty())
       return {};

@@ -27,6 +27,7 @@ SOFTWARE.
 
 #include "pch.h"
 #include "OSurfaceBitmapFactory.hpp"
+#include "IBitmapFactory.hpp"
 #include "OBitmapFactory.hpp"
 #include "OContinuousBitmap.hpp"
 #include "OStillBitmap.hpp"
@@ -51,6 +52,11 @@ using namespace anka::Core::Object;
 struct OSurfaceBitmapFactory::Impl
 {
 	ObjectIdentity m_identity {L"SurfaceBitmapFactoryObject"};
+	IBitmapFactory& m_bitmaps;
+
+	explicit Impl(IBitmapFactory& bitmaps) noexcept :
+		m_bitmaps {bitmaps}
+	{}
 
 	//
 	// IObject delegation
@@ -85,45 +91,61 @@ struct OSurfaceBitmapFactory::Impl
 	winrt::com_ptr<ID2D1Bitmap> upload(SurfaceId surface, const DecodedImage& image)
 	{
 		winrt::com_ptr<ID2D1Bitmap> bitmap;
-		OBitmapFactory::getInstance().createFromMemory(
-			surface, image.pixels(), image.stride(), sizeOf(image), bitmap.put());
+		if (image.empty())
+			return nullptr;
+
+		if (!m_bitmaps.createFromMemory(surface, image.bytes().data(), image.stride(),
+		                                sizeOf(image), bitmap.put()))
+			return nullptr;
+
 		return bitmap;
 	}
 
 	std::unique_ptr<ISurfaceBitmap> buildStill(SurfaceId surface, const ImageSequence& sequence)
 	{
-		const DecodedImage& image = sequence.frame(0).image();
-		const auto bitmap = upload(surface, image);
-		if (!bitmap) {
+		const DecodedImage& image {sequence.frame(0).image()};
+		const auto bitmap {upload(surface, image)};
+		if (!bitmap)
 			return nullptr;
-		}
+
 		return std::make_unique<OStillBitmap>(bitmap.get(), sizeOf(image));
 	}
 
 	bool appendFrame(OContinuousBitmap& target, SurfaceId surface, const ImageFrame& frame)
 	{
-		const auto bitmap = upload(surface, frame.image());
-		if (!bitmap) {
+		const auto bitmap {upload(surface, frame.image())};
+		if (!bitmap)
 			return false;
-		}
+
 		target.addFrame(bitmap.get(), frame.delay());
+		return true;
+	}
+
+	bool appendFrames(OContinuousBitmap& target, SurfaceId surface,
+	                  const ImageSequence& sequence)
+	{
+		for (std::size_t index {0}; index < sequence.frameCount(); ++index)
+			if (!appendFrame(target, surface, sequence.frame(index)))
+				return false;
+
 		return true;
 	}
 
 	std::unique_ptr<ISurfaceBitmap> buildContinuous(SurfaceId surface, const ImageSequence& sequence)
 	{
-		auto target = std::make_unique<OContinuousBitmap>(sizeOf(sequence.frame(0).image()), sequence.loopCount());
-		for (std::size_t index = 0; index < sequence.frameCount(); ++index) {
-			if (!appendFrame(*target, surface, sequence.frame(index))) return nullptr;
-		}
+		auto target {std::make_unique<OContinuousBitmap>(sizeOf(sequence.frame(0).image()),
+		                                                  sequence.loopCount())};
+		if (!appendFrames(*target, surface, sequence))
+			return nullptr;
+
 		return target;
 	}
 
 	std::unique_ptr<ISurfaceBitmap> create(SurfaceId surface, const ImageSequence& sequence)
 	{
-		if (sequence.empty()) {
+		if (surface == k_invalidSurface || sequence.empty())
 			return nullptr;
-		}
+
 		return sequence.isAnimated() ? buildContinuous(surface, sequence) : buildStill(surface, sequence);
 	}
 };
@@ -132,7 +154,11 @@ struct OSurfaceBitmapFactory::Impl
 // OSurfaceBitmapFactory Implementation
 // -----------------------------------------------------------------------------
 OSurfaceBitmapFactory::OSurfaceBitmapFactory() :
-	m_pImpl {std::make_unique<Impl>()}
+	OSurfaceBitmapFactory {OBitmapFactory::getInstance()}
+{}
+// -----------------------------------------------------------------------------
+OSurfaceBitmapFactory::OSurfaceBitmapFactory(IBitmapFactory& bitmaps) :
+	m_pImpl {std::make_unique<Impl>(bitmaps)}
 {}
 // -----------------------------------------------------------------------------
 OSurfaceBitmapFactory::~OSurfaceBitmapFactory() noexcept = default;

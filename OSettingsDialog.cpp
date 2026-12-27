@@ -30,6 +30,9 @@ SOFTWARE.
 
 #include <winrt/Windows.UI.h>
 
+#include <memory>
+#include <utility>
+
 using namespace talay::GUI::Settings;
 using namespace winrt;
 using namespace winrt::Microsoft::UI::Xaml;
@@ -39,6 +42,7 @@ using namespace winrt::Microsoft::UI::Xaml::Media;
 using anka::Core::Localization::OLocalizationService;
 using talay::Localization::Language;
 using talay::Settings::ISettingsPresenter;
+using talay::Settings::SettingsApplyResult;
 using talay::Settings::SettingsState;
 
 // -----------------------------------------------------------------------------
@@ -219,15 +223,40 @@ namespace
 // -----------------------------------------------------------------------------
 struct OSettingsDialog::Impl
 {
-   ISettingsPresenter& m_presenter;
+   // Coroutines and queued handlers retain this small session, not Impl. The
+   // owner invalidates its presenter before MainWindow destroys that presenter.
+   struct Session
+   {
+      explicit Session(ISettingsPresenter& settingsPresenter) : presenter {&settingsPresenter} {}
 
-   // One dialog at a time: ShowAsync throws if a second overlay opens, so
-   // re-entrant show() calls are ignored while this is true.
-   bool m_active {false};
+      bool tryActivate(void) noexcept
+      {
+         if (!presenter || active)
+            return false;
+
+         active = true;
+         return true;
+      }
+
+      void deactivate(void) noexcept { active = false; }
+
+      void detach(void) noexcept
+      {
+         presenter = nullptr;
+         active = false;
+      }
+
+      ISettingsPresenter* presenter;
+      bool active {false};
+   };
+
+   std::shared_ptr<Session> m_session;
 
    explicit Impl(ISettingsPresenter& presenter) :
-      m_presenter {presenter}
+      m_session {std::make_shared<Session>(presenter)}
    {}
+
+   ~Impl() { m_session->detach(); }
 
    // Every editable control in one place, so snapshots can be loaded into the
    // view and read back without the builders knowing about state at all.
@@ -332,13 +361,52 @@ struct OSettingsDialog::Impl
 
    // "Defaults" must not close the dialog: cancel the dismissal and reload
    // the controls with the factory snapshot instead.
-   void wireDefaultsButton(const ContentDialog& dialog, const Controls& controls)
+   static void restoreDefaults(const std::shared_ptr<Session>& session,
+                               const Controls& controls,
+                               const ContentDialogButtonClickEventArgs& args) noexcept
+   {
+      try {
+         if (!session->presenter)
+            return;
+
+         args.Cancel(true);
+         applyState(controls, session->presenter->defaultState());
+      } catch (...) {}
+   }
+
+   static void wireDefaultsButton(const ContentDialog& dialog, const Controls& controls,
+                                  const std::shared_ptr<Session>& session)
    {
       dialog.SecondaryButtonClick(
-         [this, controls](ContentDialog const&, ContentDialogButtonClickEventArgs const& args) {
-            args.Cancel(true);
-            applyState(controls, m_presenter.defaultState());
+         [controls, session](ContentDialog const&, ContentDialogButtonClickEventArgs const& args) {
+            restoreDefaults(session, controls, args);
          });
+   }
+
+   // Host callbacks and WinRT calls must not unwind through UI event or
+   // dispatcher boundaries.
+   static void invokeReset(const std::shared_ptr<Session>& session,
+                           const std::function<void(void)>& onReset) noexcept
+   {
+      try {
+         if (session->presenter && onReset)
+            onReset();
+      } catch (...) {}
+   }
+
+   static void requestReset(const weak_ref<ContentDialog>& weakDialog,
+                            const std::shared_ptr<Session>& session,
+                            const std::function<void(void)>& onReset) noexcept
+   {
+      try {
+         const ContentDialog dialog {weakDialog.get()};
+         if (!dialog || !session->presenter || !onReset)
+            return;
+
+         dialog.Hide();
+         dialog.DispatcherQueue().TryEnqueue(
+            [session, onReset] { invokeReset(session, onReset); });
+      } catch (...) {}
    }
 
    // The destructive flow leaves the dialog: hide it, then let the host run its
@@ -346,47 +414,90 @@ struct OSettingsDialog::Impl
    // dispatcher tick — past this one's close — or WinUI's one-dialog-per-XamlRoot
    // rule makes it throw into the void. The weak dialog reference avoids a cycle.
    static void wireResetButton(const Controls& controls, const ContentDialog& dialog,
-                               const Callbacks& callbacks)
+                               const Callbacks& callbacks,
+                               const std::shared_ptr<Session>& session)
    {
       controls.resetLibrary.Click(
-         [weak = winrt::make_weak(dialog), onReset = callbacks.onResetLibraryRequested](auto const&, auto const&) {
-            const auto live {weak.get()};
-            if (!live || !onReset)
-               return;
-
-            live.Hide();
-            live.DispatcherQueue().TryEnqueue([onReset] { onReset(); });
+         [weak = winrt::make_weak(dialog), session,
+          onReset = callbacks.onResetLibraryRequested](auto const&, auto const&) {
+            requestReset(weak, session, onReset);
          });
    }
 
-   ContentDialog buildView(const XamlRoot& host, const Controls& controls, const Callbacks& callbacks)
+   static ContentDialog buildView(const XamlRoot& host, const Controls& controls,
+                                  const Callbacks& callbacks,
+                                  const std::shared_ptr<Session>& session)
    {
       ContentDialog dialog {makeDialog(host, controls)};
-      wireDefaultsButton(dialog, controls);
-      wireResetButton(controls, dialog, callbacks);
+      wireDefaultsButton(dialog, controls, session);
+      wireResetButton(controls, dialog, callbacks, session);
       return dialog;
    }
 
-   // By-value parameters keep host and callbacks alive across the suspension;
-   // the Impl itself is kept alive by the window that owns the dialog object.
-   fire_and_forget run(XamlRoot host, Callbacks callbacks)
+   static bool shouldApply(ContentDialogResult result, const Callbacks& callbacks)
    {
-      m_active = true;
-      Controls controls {makeControls()};
-      applyState(controls, m_presenter.currentState());
+      return result == ContentDialogResult::Primary && callbacks.onApplied;
+   }
 
-      ContentDialog dialog {buildView(host, controls, callbacks)};
+   static Windows::Foundation::IAsyncOperation<ContentDialogResult>
+   showAndDeactivate(const ContentDialog& dialog, const std::shared_ptr<Session>& session)
+   {
       const ContentDialogResult result {co_await dialog.ShowAsync()};
-      m_active = false;
+      session->deactivate();
+      co_return result;
+   }
 
-      if (result != ContentDialogResult::Primary || !callbacks.onApplied)
+   static void applyIfAttached(const std::shared_ptr<Session>& session,
+                               const Controls& controls, const Callbacks& callbacks)
+   {
+      if (!session->presenter || !callbacks.onApplied)
+         return;
+
+      const SettingsApplyResult result {session->presenter->apply(stateFrom(controls))};
+      if (session->presenter)
+         callbacks.onApplied(result);
+   }
+
+   static Windows::Foundation::IAsyncAction
+   applyAfterClose(const ContentDialog& dialog, const Controls& controls,
+                   const Callbacks& callbacks, const std::shared_ptr<Session>& session)
+   {
+      co_await wil::resume_foreground(dialog.DispatcherQueue());
+      applyIfAttached(session, controls, callbacks);
+   }
+
+   static Windows::Foundation::IAsyncAction
+   runDialog(std::shared_ptr<Session> session, XamlRoot host, Callbacks callbacks)
+   {
+      if (!session->presenter)
          co_return;
 
-      // Let this dialog fully close before the host callback runs: WinUI allows
-      // only one ContentDialog per XamlRoot, so an apply that opens another (the
-      // restart prompt on a language change) would otherwise throw into the void.
-      co_await wil::resume_foreground(dialog.DispatcherQueue());
-      callbacks.onApplied(m_presenter.apply(stateFrom(controls)));
+      Controls controls {makeControls()};
+      applyState(controls, session->presenter->currentState());
+      ContentDialog dialog {buildView(host, controls, callbacks, session)};
+      const ContentDialogResult result {co_await showAndDeactivate(dialog, session)};
+      if (!shouldApply(result, callbacks))
+         co_return;
+
+      co_await applyAfterClose(dialog, controls, callbacks, session);
+   }
+
+   static fire_and_forget run(std::shared_ptr<Session> session,
+                              XamlRoot host, Callbacks callbacks)
+   {
+      try { co_await runDialog(session, std::move(host), std::move(callbacks)); }
+      catch (...) {}
+
+      session->deactivate();
+   }
+
+   void show(const XamlRoot& host, const Callbacks& callbacks)
+   {
+      if (!m_session->tryActivate())
+         return;
+
+      try { run(m_session, host, callbacks); }
+      catch (...) { m_session->deactivate(); }
    }
 };
 
@@ -401,9 +512,6 @@ OSettingsDialog::~OSettingsDialog() noexcept = default;
 // -----------------------------------------------------------------------------
 void OSettingsDialog::show(const winrt::Microsoft::UI::Xaml::XamlRoot& host, const Callbacks& callbacks)
 {
-   if (m_pImpl->m_active)
-      return;
-
-   m_pImpl->run(host, callbacks);
+   m_pImpl->show(host, callbacks);
 }
 // -----------------------------------------------------------------------------

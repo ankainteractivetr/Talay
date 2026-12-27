@@ -48,7 +48,9 @@ namespace
 {
    bool fileExists(const std::wstring& filePath)
    {
-      return GetFileAttributesW(filePath.c_str()) != INVALID_FILE_ATTRIBUTES;
+      const DWORD attributes {GetFileAttributesW(filePath.c_str())};
+      return attributes != INVALID_FILE_ATTRIBUTES
+         && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
    }
 }
 
@@ -81,43 +83,51 @@ struct ORecentFilesTracker::Impl
 
    bool open(const std::wstring& databasePath)
    {
-      if (!m_store->open(databasePath))
+      m_files.clear();
+      if (!m_store || !m_store->open(databasePath))
          return false;
 
       m_files = m_store->loadAll();
+      trimMirror();
       pruneMissing();
+      m_store->trim(m_capacity);
       return true;
+   }
+
+   void trimMirror(void)
+   {
+      if (m_files.size() > m_capacity)
+         m_files.resize(m_capacity);
    }
 
    // The launch-time existence sweep: entries whose file vanished since the
    // last run leave both the mirror and the store, quietly.
    void pruneMissing(void)
    {
-      const auto missing = [this](const RecentFile& file) { return !m_probe(file.filePath); };
+      const auto removable = [this](const RecentFile& file) {
+         return !m_probe(file.filePath) && m_store->removeByPath(file.filePath);
+      };
 
-      for (const auto& file : m_files | std::views::filter(missing))
-         m_store->removeByPath(file.filePath);
-
-      std::erase_if(m_files, missing);
+      std::erase_if(m_files, removable);
    }
 
    void record(const std::wstring& filePath)
    {
       const RecentFile file {.filePath = filePath, .openedUtc = m_clock()};
+      if (!m_store || !m_store->touch(file))
+         return;
 
       moveToFront(file);
-      m_store->touch(file);
       m_store->trim(m_capacity);
       notify();
    }
 
    void moveToFront(const RecentFile& file)
    {
-      std::erase_if(m_files, matches(file.filePath));
+      std::erase_if(m_files, [&file](const RecentFile& f) { return f.filePath == file.filePath; });
       m_files.insert(m_files.begin(), file);
 
-      if (m_files.size() > m_capacity)
-         m_files.resize(m_capacity);
+      trimMirror();
    }
 
    bool revalidate(const std::wstring& filePath)
@@ -131,11 +141,16 @@ struct ORecentFilesTracker::Impl
 
    bool discard(const std::wstring& filePath)
    {
-      const auto dropped = std::erase_if(m_files, matches(filePath));
+      const auto found {std::ranges::find(m_files, filePath, &RecentFile::filePath)};
+      if (!m_store || found == m_files.end())
+         return false;
 
-      m_store->removeByPath(filePath);
+      if (!m_store->removeByPath(filePath))
+         return false;
+
+      m_files.erase(found);
       notify();
-      return dropped > 0;
+      return true;
    }
 
    auto matches(const std::wstring& filePath) const
@@ -152,10 +167,14 @@ struct ORecentFilesTracker::Impl
       return paths;
    }
 
-   void notify(void)
+   void notify(void) noexcept
    {
-      if (m_onChanged)
-         m_onChanged();
+      try {
+         if (m_onChanged)
+            m_onChanged();
+      } catch (...) {
+         // Persistence has already committed; observers cannot roll it back.
+      }
    }
 };
 

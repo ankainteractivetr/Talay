@@ -29,6 +29,8 @@ SOFTWARE.
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -39,48 +41,105 @@ namespace anka::Graphics::Image
 	// described by (width, height, stride). This is the single currency every
 	// decoder produces, so callers never learn or branch on which codec ran.
 	//
-	// Value type with ownership of its pixels (std::vector): copyable and movable
-	// by default, no manual resource management. An empty() image means "decoding
-	// failed" — the natural, allocation-free way to signal a miss across the chain.
+	// Value type with owning storage and copy/move semantics. Construction accepts
+	// only non-zero dimensions, a stride covering every 4-byte pixel, and exactly
+	// stride * height bytes; invalid input becomes the canonical empty miss state.
 	class DecodedImage
 	{
 		public:
 
-			DecodedImage() = default;
+			DecodedImage() noexcept = default;
 
-			DecodedImage(std::vector<std::byte> pixels, std::uint32_t width, std::uint32_t height, std::uint32_t stride) :
-				m_pixels {std::move(pixels)},
-				m_width  {width},
-				m_height {height},
-				m_stride {stride}
-			{}
+			DecodedImage(std::vector<std::byte> pixels, std::uint32_t width,
+			             std::uint32_t height, std::uint32_t stride) noexcept
+			{
+				if (!validBuffer(pixels, width, height, stride))
+					return;
 
-			bool empty(void) const
+				m_pixels = std::move(pixels);
+				m_width = width;
+				m_height = height;
+				m_stride = stride;
+			}
+
+			DecodedImage(const DecodedImage&) = default;
+
+			DecodedImage(DecodedImage&& other) noexcept
+			{
+				swap(other);
+			}
+
+			DecodedImage& operator=(const DecodedImage& other)
+			{
+				DecodedImage replacement {other};
+				swap(replacement);
+				return *this;
+			}
+
+			DecodedImage& operator=(DecodedImage&& other) noexcept
+			{
+				DecodedImage replacement {std::move(other)};
+				swap(replacement);
+				return *this;
+			}
+
+			bool empty(void) const noexcept
 			{
 				return m_pixels.empty();
 			}
 
-			std::uint32_t width(void) const
+			std::uint32_t width(void) const noexcept
 			{
 				return m_width;
 			}
 
-			std::uint32_t height(void) const
+			std::uint32_t height(void) const noexcept
 			{
 				return m_height;
 			}
 
-			std::uint32_t stride(void) const
+			std::uint32_t stride(void) const noexcept
 			{
 				return m_stride;
 			}
 
-			const void* pixels(void) const
+			std::size_t byteCount(void) const noexcept
 			{
-				return m_pixels.data();
+				return m_pixels.size();
+			}
+
+			std::span<const std::byte> bytes(void) const noexcept
+			{
+				return m_pixels;
+			}
+
+			const void* pixels(void) const noexcept
+			{
+				return bytes().data();
 			}
 
 		private:
+
+			static constexpr std::size_t k_bytesPerPixel {4};
+
+			static bool validBuffer(std::span<const std::byte> pixels, std::uint32_t width,
+			                        std::uint32_t height, std::uint32_t stride) noexcept
+			{
+				if (width == 0 || height == 0 || width > stride / k_bytesPerPixel)
+					return false;
+
+				constexpr auto k_max {(std::numeric_limits<std::size_t>::max)()};
+				return height <= k_max / stride
+					&& pixels.size() == std::size_t {stride} * height;
+			}
+
+			void swap(DecodedImage& other) noexcept
+			{
+				m_pixels.swap(other.m_pixels);
+				std::swap(m_width, other.m_width);
+				std::swap(m_height, other.m_height);
+				std::swap(m_stride, other.m_stride);
+			}
 
 			std::vector<std::byte> m_pixels;
 			std::uint32_t          m_width  {0};

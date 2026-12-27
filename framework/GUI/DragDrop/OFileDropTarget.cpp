@@ -89,13 +89,17 @@ namespace
                                       std::unordered_set<std::wstring> allowed,
                                       FileDroppedCallback deliver)
    {
-      const auto items {co_await payload.GetStorageItemsAsync()};
+      try {
+         const auto items {co_await payload.GetStorageItemsAsync()};
 
-      for (const IStorageItem& item : items) {
-         if (passesFilter(item, allowed)) {
-            deliver(std::wstring {item.Path()});
-            co_return;
+         for (const IStorageItem& item : items) {
+            if (passesFilter(item, allowed)) {
+               deliver(std::wstring {item.Path()});
+               co_return;
+            }
          }
+      } catch (...) {
+         co_return;
       }
    }
 }

@@ -27,6 +27,7 @@ SOFTWARE.
 #ifndef TALAY_LAUNCH_LAUNCHREQUEST_HPP
 #define TALAY_LAUNCH_LAUNCHREQUEST_HPP
 
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -60,6 +61,10 @@ namespace talay::Launch
    // The argument a restart passes itself so the new process knows to seize the
    // single-instance role rather than forward to its dying predecessor.
    inline constexpr std::wstring_view k_relaunchArg {L"--relaunch"};
+
+   // Parses an already-tokenized command line. Keeping policy separate from
+   // the Windows argument source makes launch behavior deterministic to test.
+   LaunchRequest parseArguments(std::span<const std::wstring> arguments);
 
    // This process's own command line as a request.
    LaunchRequest parseCommandLine(void);

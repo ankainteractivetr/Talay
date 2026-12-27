@@ -27,7 +27,10 @@ SOFTWARE.
 #ifndef ANKA_GRAPHICS_EFFECT_PIXELVIEW_HPP
 #define ANKA_GRAPHICS_EFFECT_PIXELVIEW_HPP
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <span>
 
 namespace anka::Graphics::Effect
 {
@@ -42,6 +45,25 @@ namespace anka::Graphics::Effect
       std::uint32_t width  {0};
       std::uint32_t height {0};
       std::uint32_t stride {0};
+
+      bool valid(void) const noexcept
+      {
+         if (!pixels || width == 0 || height == 0 || width > stride / 4)
+            return false;
+
+         constexpr auto k_max {(std::numeric_limits<std::size_t>::max)()};
+         return height <= k_max / stride;
+      }
+
+      std::size_t byteCount(void) const noexcept
+      {
+         return valid() ? std::size_t {stride} * height : 0;
+      }
+
+      std::span<std::uint8_t> bytes(void) const noexcept
+      {
+         return {pixels, byteCount()};
+      }
    };
 }
 

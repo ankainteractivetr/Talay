@@ -59,6 +59,17 @@ struct ORecentFilesMenu::Impl
       m_tracker {tracker}
    {}
 
+   ~Impl() noexcept
+   {
+      try {
+         m_tracker.onChanged({});
+         if (m_submenu)
+            clearEntries();
+      } catch (...) {
+         // Destruction cannot recover from a torn-down XAML host.
+      }
+   }
+
    void attach(const MenuFlyoutSubItem& submenu)
    {
       m_submenu     = submenu;
@@ -98,10 +109,14 @@ struct ORecentFilesMenu::Impl
       return item;
    }
 
-   void requestOpen(const std::wstring& path)
+   void requestOpen(const std::wstring& path) noexcept
    {
-      if (m_onOpenRequested)
-         m_onOpenRequested(path);
+      try {
+         if (m_onOpenRequested)
+            m_onOpenRequested(path);
+      } catch (...) {
+         // Event callbacks must not unwind through WinUI.
+      }
    }
 };
 

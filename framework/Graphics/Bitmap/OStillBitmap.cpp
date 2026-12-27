@@ -58,31 +58,31 @@ OStillBitmap::OStillBitmap(ID2D1Bitmap* frame, const D2D1_SIZE_U& size) :
 // -----------------------------------------------------------------------------
 OStillBitmap::~OStillBitmap() noexcept = default;
 // -----------------------------------------------------------------------------
-bool OStillBitmap::isAnimated(void) const
+bool OStillBitmap::isAnimated(void) const noexcept
 {
 	return false;
 }
 // -----------------------------------------------------------------------------
-ID2D1Bitmap* OStillBitmap::currentFrame(void) const
+ID2D1Bitmap* OStillBitmap::currentFrame(void) const noexcept
 {
 	return m_pImpl->m_frame.get();
 }
 // -----------------------------------------------------------------------------
-D2D1_SIZE_U OStillBitmap::pixelSize(void) const
+D2D1_SIZE_U OStillBitmap::pixelSize(void) const noexcept
 {
 	return m_pImpl->m_size;
 }
 // -----------------------------------------------------------------------------
-std::chrono::milliseconds OStillBitmap::currentDelay(void) const
+std::chrono::milliseconds OStillBitmap::currentDelay(void) const noexcept
 {
 	return std::chrono::milliseconds{0};
 }
 // -----------------------------------------------------------------------------
-bool OStillBitmap::advance(void)
+bool OStillBitmap::advance(void) noexcept
 {
 	return false;
 }
 // -----------------------------------------------------------------------------
-void OStillBitmap::reset(void)
+void OStillBitmap::reset(void) noexcept
 {}
 // -----------------------------------------------------------------------------

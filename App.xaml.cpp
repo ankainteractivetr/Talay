@@ -73,8 +73,8 @@ namespace
    // A restart spawns its successor while still alive, so the successor cannot
    // claim the channel until this process exits and frees the mutex. Poll for it
    // — bounded so a predecessor that refuses to die can never hang the restart.
-   constexpr int   k_relaunchClaimAttempts {60};
-   constexpr DWORD k_relaunchClaimDelayMs  {50};   // ~3 s ceiling
+   constexpr int   k_claimAttempts {60};
+   constexpr DWORD k_claimDelayMs  {50};   // ~3 s ceiling
 
    // A conversion-only owner can absorb more convert files; any other
    // forwarded launch just pulls the dialog forward (there is no viewer here).
@@ -122,29 +122,21 @@ namespace winrt::Talay::implementation
     /// <param name="e">Details about the launch request and process.</param>
     void App::OnLaunched([[maybe_unused]] LaunchActivatedEventArgs const& e)
     {
-        // Resolve the display language before any UI loads, so the x:Uid layer and
-        // code-behind lookups resolve against the same language. A saved choice
-        // (settings) wins and is forced onto the resource system; otherwise the OS
-        // display language is used.
         anka::Core::Localization::OLocalizationService::getInstance().initialize(savedLanguageTag());
-
         const LaunchRequest request {talay::Launch::parseCommandLine()};
+
         if (HandleShellMaintenance(request)) {
             Exit();
             return;
         }
 
-        if (ClaimOrForward(request))
-            return;
-
-        configureDialogs();
-
-        if (request.mode == LaunchMode::Convert) {
-            ShowConversionWindow(request.files);
+        if (CoordinateInstance(request) != InstanceOutcome::OwnsChannel) {
+            Exit();
             return;
         }
 
-        LaunchMainWindow(request);
+        configureDialogs();
+        RouteLaunch(request);
     }
 
     // ── Launch-mode branches ──────────────────────────────────────────────────
@@ -184,39 +176,48 @@ namespace winrt::Talay::implementation
     // Explorer's per-file convert spawns — hands its request to the owner and
     // exits. An unreachable owner (it is just shutting down, e.g. the language
     // restart) makes us inherit the channel and serve the launch ourselves.
-    bool App::ClaimOrForward(LaunchRequest const& request)
+    App::InstanceOutcome App::CoordinateInstance(LaunchRequest const& request)
     {
         m_channel = std::make_unique<anka::System::Instance::OInstanceChannel>(L"InstanceChannelObject");
         if (m_channel->claim(channelName()))
-            return false;
+            return InstanceOutcome::OwnsChannel;
 
-        // A restart must become the new owner, never forward to the outgoing
-        // instance that spawned it (that would just hand control to a dying
-        // process and leave nothing running).
-        if (request.mode == LaunchMode::Relaunch) {
-            ClaimWhenFree();
-            return false;
+        if (request.mode == LaunchMode::Relaunch)
+            return ClaimWhenFree() ? InstanceOutcome::OwnsChannel : InstanceOutcome::Failed;
+
+        if (ForwardToOwner(request))
+            return InstanceOutcome::Forwarded;
+
+        return ClaimWhenFree() ? InstanceOutcome::OwnsChannel : InstanceOutcome::Failed;
+    }
+
+    bool App::ForwardToOwner(LaunchRequest const& request)
+    {
+        return m_channel->send(channelName(), talay::Launch::encodePayload(request));
+    }
+
+    // A previous owner may still be starting or shutting down. Ownership is a
+    // prerequisite for UI, so recovery is bounded and failure stops launch.
+    bool App::ClaimWhenFree()
+    {
+        for (int attempt {0}; attempt < k_claimAttempts; ++attempt) {
+            if (m_channel->claim(channelName()))
+                return true;
+
+            Sleep(k_claimDelayMs);
         }
 
-        if (m_channel->send(channelName(), talay::Launch::encodePayload(request))) {
-            Exit();
-            return true;
-        }
-
-        m_channel->claim(channelName());
         return false;
     }
 
-    // Retry the claim while the predecessor still holds the mutex; it exits
-    // moments after spawning us, so this resolves in well under a second.
-    void App::ClaimWhenFree()
+    void App::RouteLaunch(LaunchRequest const& request)
     {
-        for (int attempt {0}; attempt < k_relaunchClaimAttempts; ++attempt) {
-            if (m_channel->claim(channelName()))
-                return;
-
-            Sleep(k_relaunchClaimDelayMs);
+        if (request.mode == LaunchMode::Convert) {
+            ShowConversionWindow(request.files);
+            return;
         }
+
+        LaunchMainWindow(request);
     }
 
     // The "Convert with Talay" verb is per-user and self-healing: every normal

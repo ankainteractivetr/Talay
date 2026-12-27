@@ -31,6 +31,7 @@ SOFTWARE.
 #include "framework/Core/Object/ObjectIdentity.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -72,23 +73,18 @@ struct OConvolutionEffect::Impl
    // frame while the results land in the frame itself.
    void apply(const PixelView& frame) const
    {
-      if (frame.width == 0 || frame.height == 0)
+      if (!frame.valid())
          return;
 
-      const std::vector<std::uint8_t> snapshot {frame.pixels, frame.pixels + frameBytes(frame)};
+      const std::vector<std::uint8_t> snapshot {frame.bytes().begin(), frame.bytes().end()};
       PixelCodec::forEachPixelAt(frame, [&, this](std::uint8_t* pixel, std::uint32_t x, std::uint32_t y)
          { convolvePixel(snapshot, frame, pixel, x, y); });
-   }
-
-   static std::size_t frameBytes(const PixelView& frame)
-   {
-      return static_cast<std::size_t>(frame.stride) * frame.height;
    }
 
    void convolvePixel(const std::vector<std::uint8_t>& snapshot, const PixelView& frame,
                       std::uint8_t* pixel, std::uint32_t x, std::uint32_t y) const
    {
-      float sums[k_channels] {};
+      std::array<float, k_channels> sums {};
 
       for (std::size_t tap {0}; tap < ConvolutionKernel::k_taps; ++tap)
          accumulateTap(sums, snapshot, frame, x, y, tap);
@@ -96,7 +92,7 @@ struct OConvolutionEffect::Impl
       storeClamped(sums, pixel);
    }
 
-   void accumulateTap(float (&sums)[k_channels], const std::vector<std::uint8_t>& snapshot,
+   void accumulateTap(std::array<float, k_channels>& sums, const std::vector<std::uint8_t>& snapshot,
                       const PixelView& frame, std::uint32_t x, std::uint32_t y, std::size_t tap) const
    {
       const std::uint8_t* neighbour {neighbourAt(snapshot, frame, x, y, tap)};
@@ -121,7 +117,7 @@ struct OConvolutionEffect::Impl
    // Clamp colour back under the (filtered) alpha: premultiplied BGRA may
    // never carry more colour than coverage, or halos would oversaturate at
    // soft edges.
-   static void storeClamped(const float (&sums)[k_channels], std::uint8_t* pixel)
+   static void storeClamped(const std::array<float, k_channels>& sums, std::uint8_t* pixel)
    {
       const float alpha {std::clamp(sums[3], 0.0f, 255.0f)};
 

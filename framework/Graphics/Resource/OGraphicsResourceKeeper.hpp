@@ -72,7 +72,7 @@ namespace anka::Graphics::Resource
 
 			SurfaceId createSurface(const D2D1_SIZE_U& size) override;
 			bool      resizeSurface(SurfaceId surface, const D2D1_SIZE_U& size) override;
-			bool      destroySurface(SurfaceId surface) override;
+			bool      destroySurface(SurfaceId surface) noexcept override;
 
 			ID2D1RenderTarget* renderTarget(SurfaceId surface) const override;
 			IWICBitmap*        wicBitmap(SurfaceId surface) const override;

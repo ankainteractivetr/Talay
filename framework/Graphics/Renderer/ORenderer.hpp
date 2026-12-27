@@ -32,6 +32,8 @@ SOFTWARE.
 #include <cstdint>
 #include <memory>
 
+namespace anka::Graphics::Resource { class IGraphicsResourceKeeper; }
+
 namespace anka::Graphics::Renderer
 {
    class ORenderer final : public IRenderer
@@ -40,6 +42,8 @@ namespace anka::Graphics::Renderer
 
 			// Singleton
 			static ORenderer& getInstance();
+
+			explicit ORenderer(Resource::IGraphicsResourceKeeper& resources);
 
 			ORenderer(const ORenderer& picker) = delete;
 			ORenderer(ORenderer&& picker) noexcept = delete;

@@ -34,6 +34,12 @@ SOFTWARE.
 #include <string>
 #include <vector>
 
+namespace anka::Graphics::Image
+{
+	class IImageEncoder;
+	class IImageFileReader;
+}
+
 namespace anka::Graphics::Conversion
 {
 	/*
@@ -48,6 +54,9 @@ namespace anka::Graphics::Conversion
 			// Singleton — one stateless service per process, matching the framework's
 			// other graphics services (OImageFileReader, ORenderer, ...).
 			static OImageConverter& getInstance();
+
+			OImageConverter(Image::IImageFileReader& reader,
+			                std::vector<std::unique_ptr<Image::IImageEncoder>> encoders);
 
 			OImageConverter(const OImageConverter& converter) = delete;
 			OImageConverter(OImageConverter&& converter) noexcept = delete;

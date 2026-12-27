@@ -34,6 +34,7 @@ SOFTWARE.
 #include <cwctype>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <unordered_set>
@@ -66,9 +67,24 @@ namespace
 	}
 
 	bool isSupportedImage(const std::filesystem::directory_entry& entry,
-	                      const std::unordered_set<std::wstring>& extensions)
+	                      const std::unordered_set<std::wstring>& extensions,
+	                      std::error_code& error)
 	{
-		return entry.is_regular_file() && extensions.contains(toUpper(entry.path().extension().wstring()));
+		if (!entry.is_regular_file(error)) {
+			return false;
+		}
+
+		return extensions.contains(toUpper(entry.path().extension().wstring()));
+	}
+
+	void appendImage(std::vector<std::wstring>& paths,
+	                 const std::filesystem::directory_entry& entry,
+	                 const std::unordered_set<std::wstring>& extensions,
+	                 std::error_code& error)
+	{
+		if (isSupportedImage(entry, extensions, error)) {
+			paths.push_back(entry.path().wstring());
+		}
 	}
 
 	// Collect every supported file in 'folder'; an unreadable folder yields the
@@ -78,18 +94,31 @@ namespace
 	{
 		std::error_code error;
 		std::vector<std::wstring> paths;
-		for (const auto& entry : std::filesystem::directory_iterator(folder, error)) {
-			if (isSupportedImage(entry, extensions)) {
-				paths.push_back(entry.path().wstring());
-			}
+		std::filesystem::directory_iterator entry {folder, error};
+		const std::filesystem::directory_iterator end;
+		while (!error && entry != end) {
+			appendImage(paths, *entry, extensions, error);
+			if (!error) entry.increment(error);
 		}
-		return paths;
+
+		return error ? std::vector<std::wstring> {} : paths;
 	}
 
 	bool namePrecedes(const std::wstring& left, const std::wstring& right)
 	{
 		return toUpper(std::filesystem::path{left}.filename().wstring())
 		     < toUpper(std::filesystem::path{right}.filename().wstring());
+	}
+
+	std::optional<std::filesystem::path> imageFolder(const std::wstring& imagePath)
+	{
+		std::error_code error;
+		const auto path {std::filesystem::absolute(std::filesystem::path {imagePath}, error)};
+		if (error) {
+			return std::nullopt;
+		}
+
+		return path.parent_path();
 	}
 }
 
@@ -125,9 +154,12 @@ struct OFolderImageScanner::Impl
 			return {};
 		}
 
-		const std::filesystem::path folder = std::filesystem::path{imagePath}.parent_path();
-		std::vector<std::wstring> paths = collect(folder, buildExtensionSet(extensions));
+		const auto folder {imageFolder(imagePath)};
+		if (!folder) {
+			return {};
+		}
 
+		std::vector<std::wstring> paths {collect(*folder, buildExtensionSet(extensions))};
 		std::sort(paths.begin(), paths.end(), namePrecedes);
 		return paths;
 	}

@@ -31,9 +31,13 @@ SOFTWARE.
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace anka::Core::File;
@@ -49,44 +53,89 @@ using namespace anka::Core::File;
 // -----------------------------------------------------------------------------
 namespace
 {
-	std::string wideToUtf8(const std::wstring& text)
+	struct ConversionShape
 	{
-		if (text.empty()) {
+		int sourceLength;
+		int targetLength;
+	};
+
+	std::optional<int> checkedLength(std::size_t size)
+	{
+		constexpr auto maximum {(std::numeric_limits<int>::max)()};
+		if (size > static_cast<std::size_t>(maximum)) {
+			return std::nullopt;
+		}
+
+		return static_cast<int>(size);
+	}
+
+	std::optional<ConversionShape> utf8Shape(std::wstring_view text)
+	{
+		const auto length {checkedLength(text.size())};
+		if (!length) {
+			return std::nullopt;
+		}
+
+		const int size {::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+			text.data(), *length, nullptr, 0, nullptr, nullptr)};
+		return size > 0 ? ConversionShape {*length, size} : std::optional<ConversionShape> {};
+	}
+
+	bool encodeUtf8(std::wstring_view text, ConversionShape shape, std::string& output)
+	{
+		const int written {::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+			text.data(), shape.sourceLength, output.data(), shape.targetLength,
+			nullptr, nullptr)};
+		return written == shape.targetLength;
+	}
+
+	std::string wideToUtf8(std::wstring_view text)
+	{
+		const auto shape {utf8Shape(text)};
+		if (!shape) {
 			return {};
 		}
 
-		const int sizeNeeded {::WideCharToMultiByte(
-			CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-			nullptr, 0, nullptr, nullptr)};
-
-		if (sizeNeeded <= 0) {
+		std::string output(static_cast<std::size_t>(shape->targetLength), '\0');
+		if (!encodeUtf8(text, *shape, output)) {
 			return {};
 		}
 
-		std::string out(static_cast<std::size_t>(sizeNeeded), '\0');
-		::WideCharToMultiByte(
-			CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-			out.data(), sizeNeeded, nullptr, nullptr);
-		return out;
+		return output;
+	}
+
+	std::optional<ConversionShape> wideShape(const char* data, std::size_t size)
+	{
+		const auto length {checkedLength(size)};
+		if (data == nullptr || !length) {
+			return std::nullopt;
+		}
+
+		const int count {::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+			data, *length, nullptr, 0)};
+		return count > 0 ? ConversionShape {*length, count} : std::optional<ConversionShape> {};
+	}
+
+	bool decodeUtf8(const char* data, ConversionShape shape, std::wstring& output)
+	{
+		const int written {::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+			data, shape.sourceLength, output.data(), shape.targetLength)};
+		return written == shape.targetLength;
 	}
 
 	std::wstring utf8ToWide(const char* data, std::size_t size)
 	{
-		if (data == nullptr || size == 0) {
+		const auto shape {wideShape(data, size)};
+		if (!shape) {
 			return {};
 		}
 
-		const int sizeNeeded {::MultiByteToWideChar(
-			CP_UTF8, 0, data, static_cast<int>(size), nullptr, 0)};
-
-		if (sizeNeeded <= 0) {
+		std::wstring output(static_cast<std::size_t>(shape->targetLength), L'\0');
+		if (!decodeUtf8(data, *shape, output)) {
 			return {};
 		}
 
-		std::wstring out(static_cast<std::size_t>(sizeNeeded), L'\0');
-		::MultiByteToWideChar(
-			CP_UTF8, 0, data, static_cast<int>(size), out.data(), sizeNeeded);
-		return out;
+		return output;
 	}
 
 	bool hasUtf16LeBom(const std::vector<unsigned char>& bytes)
@@ -97,8 +146,15 @@ namespace
 	// Legacy UTF-16LE files (written by earlier versions) carried a BOM.
 	std::wstring decodeUtf16Le(const std::vector<unsigned char>& bytes)
 	{
+		static_assert(sizeof(wchar_t) == 2);
+		if (bytes.size() < 2 || (bytes.size() - 2) % sizeof(wchar_t) != 0) {
+			return {};
+		}
+
 		const std::size_t count {(bytes.size() - 2) / sizeof(wchar_t)};
-		return std::wstring(reinterpret_cast<const wchar_t*>(bytes.data() + 2), count);
+		std::wstring text(count, L'\0');
+		std::memcpy(text.data(), bytes.data() + 2, count * sizeof(wchar_t));
+		return text;
 	}
 
 	std::size_t utf8BomOffset(const std::vector<unsigned char>& bytes)
@@ -106,6 +162,19 @@ namespace
 		const bool hasBom {bytes.size() >= 3 &&
 			bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF};
 		return hasBom ? std::size_t {3} : std::size_t {0};
+	}
+
+	std::wstring decodeText(const std::vector<unsigned char>& bytes)
+	{
+		if (bytes.empty()) {
+			return {};
+		}
+		if (hasUtf16LeBom(bytes)) {
+			return decodeUtf16Le(bytes);
+		}
+
+		const std::size_t offset {utf8BomOffset(bytes)};
+		return utf8ToWide(reinterpret_cast<const char*>(bytes.data() + offset), bytes.size() - offset);
 	}
 }
 
@@ -178,16 +247,20 @@ struct OTextFile::Impl
 
 	bool writeToFile(const void* buffer, std::size_t size) const
 	{
-		if (isFileOpen()) {
-			return m_fileObject->write(static_cast<const char*>(buffer), size);
-		}
-
-		return false;
+		return m_fileObject->write(buffer, size);
 	}
 
 	bool appendTextToFile(const std::wstring& text) const
 	{
+		if (text.empty()) {
+			return isFileOpen();
+		}
+
 		const std::string utf8 {wideToUtf8(text)};
+		if (utf8.empty()) {
+			return false;
+		}
+
 		return writeToFile(utf8.data(), utf8.size());
 	}
 
@@ -203,19 +276,7 @@ struct OTextFile::Impl
 
 	std::wstring readAllTextFromFile(void)
 	{
-		const auto bytes {m_fileObject->readAll()};
-
-		if (bytes.empty()) {
-			return {};
-		}
-
-		if (hasUtf16LeBom(bytes)) {
-			return decodeUtf16Le(bytes);
-		}
-
-		const std::size_t offset {utf8BomOffset(bytes)};
-		return utf8ToWide(reinterpret_cast<const char*>(bytes.data() + offset),
-								bytes.size() - offset);
+		return decodeText(m_fileObject->readAll());
 	}
 };
 

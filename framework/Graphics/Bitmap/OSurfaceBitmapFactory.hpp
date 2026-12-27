@@ -33,6 +33,8 @@ SOFTWARE.
 
 namespace anka::Graphics::Bitmap
 {
+	class IBitmapFactory;
+
 	/*
 	*
 	* Concrete Surface Bitmap Factory Class
@@ -44,6 +46,8 @@ namespace anka::Graphics::Bitmap
 
 			// Singleton
 			static OSurfaceBitmapFactory& getInstance();
+
+			explicit OSurfaceBitmapFactory(IBitmapFactory& bitmaps);
 
 			OSurfaceBitmapFactory(const OSurfaceBitmapFactory& factory) = delete;
 			OSurfaceBitmapFactory(OSurfaceBitmapFactory&& factory) noexcept = delete;

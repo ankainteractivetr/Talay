@@ -7,15 +7,6 @@
     <Filter Include="framework\Core">
       <UniqueIdentifier>{d1a779ed-3262-4700-a8b1-1544b692d3b9}</UniqueIdentifier>
     </Filter>
-    <Filter Include="framework\Core\Error">
-      <UniqueIdentifier>{f43ac198-04b8-4608-aa1d-d96b6541842d}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="framework\Core\Error\Exception">
-      <UniqueIdentifier>{f3d9e38b-9c10-41bd-ae87-7aa3eea97dbc}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="framework\Core\Error\ExceptionHandler">
-      <UniqueIdentifier>{9db5eea0-47f8-47ec-ab00-cc28513ca1a1}</UniqueIdentifier>
-    </Filter>
     <Filter Include="framework\Core\IO">
       <UniqueIdentifier>{47b5f83e-79a2-4d14-9fb1-8c2ad05052b5}</UniqueIdentifier>
     </Filter>
@@ -199,12 +190,6 @@
   <ItemGroup>
     <ClCompile Include="pch.cpp" />
     <ClCompile Include="$(GeneratedFilesDir)module.g.cpp" />
-    <ClCompile Include="framework\Core\Error\Exception\OException.cpp">
-      <Filter>framework\Core\Error\Exception</Filter>
-    </ClCompile>
-    <ClCompile Include="framework\Core\Error\ExceptionHandler\OExceptionHandler.cpp">
-      <Filter>framework\Core\Error\ExceptionHandler</Filter>
-    </ClCompile>
     <ClCompile Include="framework\Core\IO\File\IFile.cpp">
       <Filter>framework\Core\IO\File</Filter>
     </ClCompile>
@@ -431,18 +416,6 @@
   <ItemGroup>
     <ClInclude Include="pch.h" />
     <ClInclude Include="resource.h" />
-    <ClInclude Include="framework\Core\Error\Exception\IException.hpp">
-      <Filter>framework\Core\Error\Exception</Filter>
-    </ClInclude>
-    <ClInclude Include="framework\Core\Error\Exception\OException.hpp">
-      <Filter>framework\Core\Error\Exception</Filter>
-    </ClInclude>
-    <ClInclude Include="framework\Core\Error\ExceptionHandler\IExceptionHandler.hpp">
-      <Filter>framework\Core\Error\ExceptionHandler</Filter>
-    </ClInclude>
-    <ClInclude Include="framework\Core\Error\ExceptionHandler\OExceptionHandler.hpp">
-      <Filter>framework\Core\Error\ExceptionHandler</Filter>
-    </ClInclude>
     <ClInclude Include="framework\Core\IO\File\IFile.hpp">
       <Filter>framework\Core\IO\File</Filter>
     </ClInclude>

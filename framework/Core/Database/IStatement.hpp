@@ -49,7 +49,7 @@ namespace anka::Core::Database
    * are throwaway per-query values minted by IDatabase::prepare (Factory
    * Method); they carry no identity, so they deliberately stay outside the
    * IObject hierarchy. The concrete statement releases its engine resources on
-   * destruction (RAII) and must not outlive the database that prepared it.
+   * destruction (RAII) and retains the connection resources it needs.
    *
    */
    class IStatement

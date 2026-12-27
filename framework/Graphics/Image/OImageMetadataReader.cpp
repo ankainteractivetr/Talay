@@ -33,6 +33,7 @@ SOFTWARE.
 #include <wincodec.h>
 #include <winrt/base.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cwctype>
 #include <format>
@@ -94,16 +95,14 @@ namespace
 
 	std::wstring extensionUpper(const std::wstring& path)
 	{
-		const auto dot = path.find_last_of(L'.');
-		if (dot == std::wstring::npos) {
+		const auto dot {path.find_last_of(L'.')};
+		if (dot == std::wstring::npos)
 			return {};
-		}
 
-		std::wstring ext = path.substr(dot + 1);
-		for (auto& ch : ext) {
-			ch = static_cast<wchar_t>(std::towupper(ch));
-		}
-		return ext;
+		std::wstring extension {path.substr(dot + 1)};
+		std::transform(extension.begin(), extension.end(), extension.begin(),
+			[](wchar_t character) { return static_cast<wchar_t>(std::towupper(character)); });
+		return extension;
 	}
 
 	std::wstring formatName(IWICBitmapDecoder* decoder, const std::wstring& path)
@@ -125,44 +124,59 @@ namespace
 		}
 	}
 
+	void fillExtent(IWICBitmapFrameDecode* frame, ImageMetadata& meta)
+	{
+		UINT width {0};
+		UINT height {0};
+		if (SUCCEEDED(frame->GetSize(&width, &height))) {
+			meta.width = width;
+			meta.height = height;
+		}
+	}
+
+	void fillResolution(IWICBitmapFrameDecode* frame, ImageMetadata& meta)
+	{
+		double horizontal {0.0};
+		double vertical {0.0};
+		if (SUCCEEDED(frame->GetResolution(&horizontal, &vertical))) {
+			meta.dpiX = horizontal;
+			meta.dpiY = vertical;
+		}
+	}
+
 	void fillGeometry(IWICBitmapFrameDecode* frame, ImageMetadata& meta)
 	{
-		UINT width = 0, height = 0;
-		frame->GetSize(&width, &height);
-		meta.width  = width;
-		meta.height = height;
-
-		frame->GetResolution(&meta.dpiX, &meta.dpiY);
+		fillExtent(frame, meta);
+		fillResolution(frame, meta);
 	}
 
 	winrt::com_ptr<IWICPixelFormatInfo> pixelFormatInfo(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame)
 	{
 		WICPixelFormatGUID pixelFormat {};
-		if (FAILED(frame->GetPixelFormat(&pixelFormat))) {
+		if (FAILED(frame->GetPixelFormat(&pixelFormat)))
 			return nullptr;
-		}
 
 		winrt::com_ptr<IWICComponentInfo> component;
-		if (FAILED(factory->CreateComponentInfo(pixelFormat, component.put()))) {
+		if (FAILED(factory->CreateComponentInfo(pixelFormat, component.put())))
 			return nullptr;
-		}
+
 		return component.try_as<IWICPixelFormatInfo>();
 	}
 
 	void fillPixelFormat(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame, ImageMetadata& meta)
 	{
-		const auto info = pixelFormatInfo(factory, frame);
-		if (!info) {
+		const auto info {pixelFormatInfo(factory, frame)};
+		if (!info)
 			return;
-		}
 
-		UINT bitsPerPixel = 0, channels = 0;
-		info->GetBitsPerPixel(&bitsPerPixel);
-		info->GetChannelCount(&channels);
+		UINT bitsPerPixel {0};
+		UINT channels {0};
+		if (FAILED(info->GetBitsPerPixel(&bitsPerPixel)) || FAILED(info->GetChannelCount(&channels)))
+			return;
 
-		meta.bitDepth     = bitsPerPixel;
+		meta.bitDepth = bitsPerPixel;
 		meta.channelCount = channels;
-		meta.pixelFormat  = channelName(channels);
+		meta.pixelFormat = channelName(channels);
 	}
 
 	// An embedded colour context means a tagged ICC profile; otherwise the file is
@@ -176,26 +190,31 @@ namespace
 
 	void fillFrameCount(IWICBitmapDecoder* decoder, ImageMetadata& meta)
 	{
-		UINT frames = 0;
-		if (SUCCEEDED(decoder->GetFrameCount(&frames)) && frames > 0) {
+		UINT frames {0};
+		if (SUCCEEDED(decoder->GetFrameCount(&frames)) && frames > 0)
 			meta.frameCount = frames;
-		}
+	}
+
+	void fillImageFacts(IWICImagingFactory* factory, IWICBitmapDecoder* decoder,
+	                    IWICBitmapFrameDecode* frame, const std::wstring& path,
+	                    ImageMetadata& meta)
+	{
+		meta.format = formatName(decoder, path);
+		fillFrameCount(decoder, meta);
+		fillGeometry(frame, meta);
+		fillPixelFormat(factory, frame, meta);
+		fillColorProfile(frame, meta);
 	}
 
 	void readImageFacts(const std::wstring& path, ImageMetadata& meta)
 	{
-		const auto factory = createFactory();
-		const auto decoder = factory ? openDecoder(factory.get(), path) : nullptr;
-		const auto frame   = decoder ? firstFrame(decoder.get()) : nullptr;
-		if (!frame) {
+		const auto factory {createFactory()};
+		const auto decoder {factory ? openDecoder(factory.get(), path) : nullptr};
+		const auto frame {decoder ? firstFrame(decoder.get()) : nullptr};
+		if (!frame)
 			return;
-		}
 
-		meta.format = formatName(decoder.get(), path);
-		fillFrameCount(decoder.get(), meta);
-		fillGeometry(frame.get(), meta);
-		fillPixelFormat(factory.get(), frame.get(), meta);
-		fillColorProfile(frame.get(), meta);
+		fillImageFacts(factory.get(), decoder.get(), frame.get(), path, meta);
 	}
 
 	// -------------------------------------------------------------------------
@@ -218,9 +237,8 @@ namespace
 	{
 		FILETIME local {};
 		SYSTEMTIME civil {};
-		if (!FileTimeToLocalFileTime(&fileTime, &local) || !FileTimeToSystemTime(&local, &civil)) {
+		if (!FileTimeToLocalFileTime(&fileTime, &local) || !FileTimeToSystemTime(&local, &civil))
 			return {};
-		}
 
 		return std::format(L"{:04}-{:02}-{:02} {:02}:{:02}",
 			civil.wYear, civil.wMonth, civil.wDay, civil.wHour, civil.wMinute);
@@ -229,9 +247,8 @@ namespace
 	void readFileFacts(const std::wstring& path, ImageMetadata& meta)
 	{
 		WIN32_FILE_ATTRIBUTE_DATA data {};
-		if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+		if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
 			return;
-		}
 
 		meta.fileSizeBytes   = combineSize(data.nFileSizeHigh, data.nFileSizeLow);
 		meta.created         = formatFileTime(data.ftCreationTime);

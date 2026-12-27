@@ -48,7 +48,9 @@ namespace talay::GUI::Library
    * never requeries). Rows and tiles are built in code and borrow the bound
    * resource host's styles, each carrying a right-click menu (open /
    * convert / unfavorite / remove) whose picks report through the host
-   * callbacks, the thumbnail grid memoizes decoded WIC thumbnails per path,
+   * callbacks, the thumbnail grid memoizes decoded WIC thumbnails per path
+   * (decoded on background workers, so tiles appear first and fill in),
+   * nothing is queried or rendered until the host first activates the panel,
    * and the library arrives by reference (Dependency Inversion) — the panel
    * neither creates nor owns it. One instance per window (not a singleton).
    *
@@ -81,6 +83,8 @@ namespace talay::GUI::Library
          //
 
          void attach(const LibraryPanelControls& controls) override;
+
+         void setActive(bool active) override;
 
          void refresh(void) override;
 

@@ -29,6 +29,13 @@ SOFTWARE.
 
 #include "IIniFile.hpp"
 
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
 namespace anka
 {
 	namespace Core

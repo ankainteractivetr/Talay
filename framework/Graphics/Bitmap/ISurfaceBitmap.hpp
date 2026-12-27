@@ -51,25 +51,25 @@ namespace anka::Graphics::Bitmap
 			virtual ~ISurfaceBitmap() noexcept = default;
 
 			// True for an animation (more than one frame), false for a still.
-			virtual bool isAnimated(void) const = 0;
+			virtual bool isAnimated(void) const noexcept = 0;
 
 			// The frame to draw right now; never null for a valid bitmap.
-			virtual ID2D1Bitmap* currentFrame(void) const = 0;
+			virtual ID2D1Bitmap* currentFrame(void) const noexcept = 0;
 
 			// Intrinsic pixel size of the image (every frame shares it).
-			virtual D2D1_SIZE_U pixelSize(void) const = 0;
+			virtual D2D1_SIZE_U pixelSize(void) const noexcept = 0;
 
 			// How long the current frame stays up before advance() should be called;
 			// zero for a still, the cue not to schedule any playback.
-			virtual std::chrono::milliseconds currentDelay(void) const = 0;
+			virtual std::chrono::milliseconds currentDelay(void) const noexcept = 0;
 
 			// Step to the next frame; returns true iff the visible frame changed and
 			// the caller should re-blit. Always false for a still or a finished,
 			// non-looping animation resting on its last frame.
-			virtual bool advance(void) = 0;
+			virtual bool advance(void) noexcept = 0;
 
 			// Restart playback from the first frame.
-			virtual void reset(void) = 0;
+			virtual void reset(void) noexcept = 0;
 	};
 }
 

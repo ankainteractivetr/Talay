@@ -38,22 +38,32 @@ namespace anka::Graphics::Image::ImageInfoText
    {
       const std::wstring k_dash {L"—"};
 
+      struct ScaledBytes
+      {
+         double      value {0.0};
+         std::size_t unit  {0};
+      };
+
+      ScaledBytes scaledBytes(std::uint64_t bytes, std::size_t unitCount)
+      {
+         ScaledBytes scaled {static_cast<double>(bytes), 0};
+         while (scaled.value >= 1024.0 && scaled.unit + 1 < unitCount) {
+            scaled.value /= 1024.0;
+            ++scaled.unit;
+         }
+
+         return scaled;
+      }
+
       // Scale a non-zero byte count to the largest unit that keeps it readable.
       std::wstring scaleBytes(std::uint64_t bytes)
       {
          static constexpr const wchar_t* units[] {L"B", L"KB", L"MB", L"GB"};
-         double      value {static_cast<double>(bytes)};
-         std::size_t unit  {0};
+         const ScaledBytes scaled {scaledBytes(bytes, std::size(units))};
+         if (scaled.unit == 0)
+            return std::format(L"{} {}", bytes, units[scaled.unit]);
 
-         while (value >= 1024.0 && unit + 1 < std::size(units)) {
-            value /= 1024.0;
-            ++unit;
-         }
-
-         if (unit == 0)
-            return std::format(L"{} {}", bytes, units[unit]);
-
-         return std::format(L"{:.1f} {}", value, units[unit]);
+         return std::format(L"{:.1f} {}", scaled.value, units[scaled.unit]);
       }
    }
 
@@ -83,7 +93,7 @@ namespace anka::Graphics::Image::ImageInfoText
       if (bytes == 0)
          return k_dash;
 
-      const std::uint64_t kib {(bytes + 1023) / 1024};
+      const std::uint64_t kib {bytes / 1024 + (bytes % 1024 != 0)};
       return std::format(L"{} KB", kib);
    }
 

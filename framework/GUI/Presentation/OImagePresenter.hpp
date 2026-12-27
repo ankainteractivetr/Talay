@@ -31,6 +31,10 @@ SOFTWARE.
 
 #include <memory>
 
+namespace anka::Graphics::Bitmap { class ISurfaceBitmapFactory; }
+namespace anka::Graphics::Renderer { class IRenderer; }
+namespace anka::Graphics::Resource { class IGraphicsResourceKeeper; }
+
 namespace anka::GUI::Presentation
 {
    /*
@@ -41,11 +45,10 @@ namespace anka::GUI::Presentation
    * uploads its frames through the surface-bitmap factory, draws the visible frame
    * 1:1 into the surface and copies it into a WriteableBitmap the Image shows. An
    * animation additionally gets a DispatcherTimer keyed to each frame's delay,
-   * re-blitting on every advance. The renderer, resource keeper and bitmap factory
-   * it relies on are shared singletons it merely consumes; everything it owns (the
-   * surface id, the current bitmap, the canvas, the timer) is hidden behind a
-   * pimpl. One instance lives per displayed image surface (not a singleton — a
-   * window owns it).
+   * re-blitting on every advance. Renderer, resource-keeper and bitmap-factory
+   * interfaces are injectable; the default constructor binds the application's
+   * shared services. Everything owned by one presenter is hidden behind a pimpl,
+   * including a move-only lease that releases its surface automatically.
    *
    */
    class OImagePresenter final : public IImagePresenter
@@ -53,6 +56,9 @@ namespace anka::GUI::Presentation
       public:
 
          OImagePresenter();
+         OImagePresenter(anka::Graphics::Renderer::IRenderer& renderer,
+                         anka::Graphics::Resource::IGraphicsResourceKeeper& resources,
+                         anka::Graphics::Bitmap::ISurfaceBitmapFactory& bitmaps);
 
          OImagePresenter(const OImagePresenter& presenter) = delete;
          OImagePresenter(OImagePresenter&& presenter) noexcept = delete;

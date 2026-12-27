@@ -31,6 +31,8 @@ SOFTWARE.
 #include "framework/Core/Object/ObjectIdentity.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -47,7 +49,11 @@ struct OImageLibrary::Impl
    ObjectIdentity m_identity {L"ImageLibraryObject"};
 
    std::unique_ptr<Store::ILibraryStore> m_store;
-   std::vector<LibraryEntry>             m_entries;
+
+   // The collection, read lazily: logically const, so reads may fill it.
+   mutable std::vector<LibraryEntry>     m_entries;
+   mutable bool                          m_loaded {false};
+
    LibraryChangedCallback                m_onChanged;
 
    explicit Impl(std::unique_ptr<Store::ILibraryStore> store) :
@@ -56,11 +62,20 @@ struct OImageLibrary::Impl
 
    bool open(const std::wstring& databasePath)
    {
-      if (!m_store->open(databasePath))
-         return false;
+      m_entries.clear();
+      m_loaded = false;
+      return m_store->open(databasePath);
+   }
 
-      m_entries = m_store->loadAll();
-      return true;
+   // The gate for everything that needs the whole collection.
+   std::vector<LibraryEntry>& entries(void) const
+   {
+      if (!m_loaded) {
+         m_entries = m_store->loadAll();
+         m_loaded  = true;
+      }
+
+      return m_entries;
    }
 
    void notifyChanged(void) const
@@ -75,17 +90,20 @@ struct OImageLibrary::Impl
                           [&filePath](const LibraryEntry& entry) { return entry.filePath == filePath; });
    }
 
+   // The store's unique path index answers this in one lookup, loaded or not.
+   std::optional<bool> favoriteMark(const std::wstring& filePath) const
+   {
+      return m_store->favoriteMark(filePath);
+   }
+
    bool contains(const std::wstring& filePath) const
    {
-      return std::any_of(m_entries.begin(), m_entries.end(),
-                         [&filePath](const LibraryEntry& entry) { return entry.filePath == filePath; });
+      return favoriteMark(filePath).has_value();
    }
 
    bool isFavorite(const std::wstring& filePath) const
    {
-      return std::any_of(m_entries.begin(), m_entries.end(),
-                         [&filePath](const LibraryEntry& entry)
-                         { return entry.isFavorite && entry.filePath == filePath; });
+      return favoriteMark(filePath).value_or(false);
    }
 
    // Adding an already-present path is a successful no-op, so the caller's
@@ -100,32 +118,36 @@ struct OImageLibrary::Impl
       if (persisted.id == 0)
          return false;
 
-      m_entries.push_back(std::move(persisted));
+      if (m_loaded)
+         m_entries.push_back(std::move(persisted));
+
       notifyChanged();
       return true;
    }
 
    bool remove(const std::wstring& filePath)
    {
-      const auto entry = findByPath(filePath);
-      if (entry == m_entries.end())
+      if (!contains(filePath))
          return true;
 
       if (!m_store->removeByPath(filePath))
          return false;
 
-      m_entries.erase(entry);
+      if (const auto entry = findByPath(filePath); entry != m_entries.end())
+         m_entries.erase(entry);
+
       notifyChanged();
       return true;
    }
 
    bool setFavorite(const std::wstring& filePath, bool favorite)
    {
-      const auto entry = findByPath(filePath);
-      if (entry == m_entries.end() || !m_store->setFavorite(filePath, favorite))
+      if (!contains(filePath) || !m_store->setFavorite(filePath, favorite))
          return false;
 
-      entry->isFavorite = favorite;
+      if (const auto entry = findByPath(filePath); entry != m_entries.end())
+         entry->isFavorite = favorite;
+
       notifyChanged();
       return true;
    }
@@ -156,9 +178,9 @@ struct OImageLibrary::Impl
    std::vector<std::wstring> allPaths(void) const
    {
       std::vector<std::wstring> paths;
-      paths.reserve(m_entries.size());
+      paths.reserve(entries().size());
 
-      for (const LibraryEntry& entry : m_entries)
+      for (const LibraryEntry& entry : entries())
          paths.push_back(entry.filePath);
 
       return paths;
@@ -167,7 +189,7 @@ struct OImageLibrary::Impl
    // An already-empty library clears successfully without touching the store.
    bool clear(void)
    {
-      if (m_entries.empty())
+      if (entries().empty())
          return true;
 
       if (!m_store->clearAll())
@@ -182,8 +204,9 @@ struct OImageLibrary::Impl
    {
       const auto specification = OSpecificationFactory::fromFilter(filter);
 
+      const auto& all {entries()};
       std::vector<LibraryEntry> matches;
-      std::copy_if(m_entries.begin(), m_entries.end(), std::back_inserter(matches),
+      std::copy_if(all.begin(), all.end(), std::back_inserter(matches),
                    [&specification](const LibraryEntry& entry)
                    { return specification->isSatisfiedBy(entry); });
       return matches;
@@ -193,7 +216,7 @@ struct OImageLibrary::Impl
    std::vector<std::wstring> distinctValues(std::wstring LibraryEntry::* field) const
    {
       std::set<std::wstring> values;
-      for (const auto& entry : m_entries)
+      for (const auto& entry : entries())
          values.insert(entry.*field);
 
       return {values.begin(), values.end()};
@@ -254,6 +277,11 @@ bool OImageLibrary::clear(void)
    return m_pImpl->clear();
 }
 // -----------------------------------------------------------------------------
+std::optional<bool> OImageLibrary::favoriteMark(const std::wstring& filePath) const
+{
+   return m_pImpl->favoriteMark(filePath);
+}
+// -----------------------------------------------------------------------------
 bool OImageLibrary::contains(const std::wstring& filePath) const
 {
    return m_pImpl->contains(filePath);
@@ -266,7 +294,7 @@ bool OImageLibrary::isFavorite(const std::wstring& filePath) const
 // -----------------------------------------------------------------------------
 std::size_t OImageLibrary::entryCount(void) const
 {
-   return m_pImpl->m_entries.size();
+   return m_pImpl->entries().size();
 }
 // -----------------------------------------------------------------------------
 std::vector<std::wstring> OImageLibrary::allPaths(void) const

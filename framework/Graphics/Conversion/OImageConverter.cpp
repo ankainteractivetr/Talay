@@ -30,6 +30,7 @@ SOFTWARE.
 #include "framework/Graphics/Effect/EffectApplication.hpp"
 #include "framework/Graphics/Image/DecodedImage.hpp"
 #include "framework/Graphics/Image/IImageEncoder.hpp"
+#include "framework/Graphics/Image/IImageFileReader.hpp"
 #include "framework/Graphics/Image/OFreeImageEncoder.hpp"
 #include "framework/Graphics/Image/OImageFileReader.hpp"
 
@@ -47,6 +48,7 @@ using namespace anka::Core::Object;
 using anka::Graphics::Effect::IPixelEffect;
 using anka::Graphics::Image::DecodedImage;
 using anka::Graphics::Image::IImageEncoder;
+using anka::Graphics::Image::IImageFileReader;
 using anka::Graphics::Image::OFreeImageEncoder;
 using anka::Graphics::Image::OImageFileReader;
 
@@ -93,6 +95,13 @@ namespace
 	{
 		return { transformedExtension(extension, std::towlower), transformedExtension(extension, std::towupper) };
 	}
+
+	std::vector<std::unique_ptr<IImageEncoder>> defaultEncoders(void)
+	{
+		std::vector<std::unique_ptr<IImageEncoder>> encoders;
+		encoders.push_back(std::make_unique<OFreeImageEncoder>());
+		return encoders;
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -101,16 +110,17 @@ namespace
 struct OImageConverter::Impl
 {
 	ObjectIdentity                              m_identity {L"ImageConverterObject"};
+	IImageFileReader&                          m_reader;
 
 	// The encode chain, in priority order. FreeImage covers every format the UI
 	// offers today; new backends (a WIC encoder, an HEIC writer, ...) slot in here
 	// as extra strategies — convert() below never changes (Open/Closed).
 	std::vector<std::unique_ptr<IImageEncoder>> m_encoders;
 
-	Impl()
-	{
-		m_encoders.push_back(std::make_unique<OFreeImageEncoder>());
-	}
+	Impl(IImageFileReader& reader, std::vector<std::unique_ptr<IImageEncoder>> encoders) :
+		m_reader {reader},
+		m_encoders {std::move(encoders)}
+	{}
 
 	const std::wstring& getObjectName(void) const
 	{
@@ -130,11 +140,10 @@ struct OImageConverter::Impl
 	// Try each encoder in turn; succeed at the first that writes the file.
 	bool encode(const DecodedImage& image, const std::wstring& path) const
 	{
-		for (const auto& encoder : m_encoders) {
-			if (encoder->encode(image, path)) {
+		for (const auto& encoder : m_encoders)
+			if (encoder && encoder->encode(image, path))
 				return true;
-			}
-		}
+
 		return false;
 	}
 
@@ -153,34 +162,31 @@ struct OImageConverter::Impl
 	// points; a null effect means "write the pixels exactly as decoded".
 	ConversionResult convertImage(const ConversionRequest& request, const IPixelEffect* effect) const
 	{
-		if (!requestIsComplete(request)) {
+		if (!requestIsComplete(request))
 			return {};
-		}
 
-		const DecodedImage image = sourceImage(request.sourcePath, effect);
-		if (image.empty()) {
+		const DecodedImage image {sourceImage(request.sourcePath, effect)};
+		if (image.empty())
 			return {};
-		}
 
 		return writeImage(image, composeOutputPath(request));
 	}
 
 	// The decoded source, with the optional effect baked into a copy — the
 	// decode itself is never mutated.
-	static DecodedImage sourceImage(const std::wstring& path, const IPixelEffect* effect)
+	DecodedImage sourceImage(const std::wstring& path, const IPixelEffect* effect) const
 	{
-		DecodedImage image = OImageFileReader::getInstance().read(path);
-		if (effect != nullptr) {
+		DecodedImage image {m_reader.read(path)};
+		if (effect)
 			return EffectApplication::applied(image, *effect);
-		}
 
 		return image;
 	}
 
 	ConversionResult writeImage(const DecodedImage& image, const std::wstring& outputPath) const
 	{
-		const bool written = encode(image, outputPath);
-		return {written, written ? outputPath : std::wstring{}};
+		const bool written {encode(image, outputPath)};
+		return {written, written ? outputPath : std::wstring {}};
 	}
 
 	// The codec key the first capable encoder would use for 'extension', or empty
@@ -188,12 +194,19 @@ struct OImageConverter::Impl
 	std::wstring firstEncodableKey(const std::wstring& extension) const
 	{
 		for (const auto& encoder : m_encoders) {
-			const std::wstring key = encoder->encodableFormatKey(extension);
-			if (!key.empty()) {
+			const std::wstring key {encoder ? encoder->encodableFormatKey(extension) : std::wstring {}};
+			if (!key.empty())
 				return key;
-			}
 		}
 		return {};
+	}
+
+	void appendWritable(const std::wstring& candidate, std::unordered_set<std::wstring>& seen,
+	                    std::vector<WritableFormat>& formats) const
+	{
+		const std::wstring key {firstEncodableKey(candidate)};
+		if (!key.empty() && seen.insert(key).second)
+			formats.push_back(makeWritableFormat(candidate));
 	}
 
 	// Keep each candidate the chain can write, collapsing every alias of one codec
@@ -202,12 +215,9 @@ struct OImageConverter::Impl
 	{
 		std::unordered_set<std::wstring> seen;
 		std::vector<WritableFormat> formats;
-		for (const auto& candidate : candidates) {
-			const std::wstring key = firstEncodableKey(candidate);
-			if (!key.empty() && seen.insert(key).second) {
-				formats.push_back(makeWritableFormat(candidate));
-			}
-		}
+		for (const auto& candidate : candidates)
+			appendWritable(candidate, seen, formats);
+
 		return formats;
 	}
 };
@@ -216,7 +226,12 @@ struct OImageConverter::Impl
 // OImageConverter Implementation
 // -----------------------------------------------------------------------------
 OImageConverter::OImageConverter() :
-	m_pImpl {std::make_unique<Impl>()}
+	OImageConverter {OImageFileReader::getInstance(), defaultEncoders()}
+{}
+// -----------------------------------------------------------------------------
+OImageConverter::OImageConverter(IImageFileReader& reader,
+	std::vector<std::unique_ptr<IImageEncoder>> encoders) :
+	m_pImpl {std::make_unique<Impl>(reader, std::move(encoders))}
 {}
 // -----------------------------------------------------------------------------
 OImageConverter::~OImageConverter() noexcept = default;
