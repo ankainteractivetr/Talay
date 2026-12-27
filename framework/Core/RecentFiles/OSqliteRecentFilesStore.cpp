@@ -50,8 +50,8 @@ namespace
    constexpr const wchar_t* k_selectAllSql =
       L"SELECT file_path, opened_utc FROM recent_file ORDER BY id DESC";
 
-   constexpr const wchar_t* k_insertSql =
-      L"INSERT INTO recent_file (file_path, opened_utc) VALUES (?, ?)";
+   constexpr const wchar_t* k_upsertSql =
+      L"INSERT OR REPLACE INTO recent_file (file_path, opened_utc) VALUES (?, ?)";
 
    constexpr const wchar_t* k_deleteByPathSql =
       L"DELETE FROM recent_file WHERE file_path = ?";
@@ -75,24 +75,35 @@ struct OSqliteRecentFilesStore::Impl
       m_database {std::move(database)}
    {}
 
+   std::unique_ptr<IStatement> prepare(const wchar_t* sql)
+   {
+      return m_database ? m_database->prepare(sql) : nullptr;
+   }
+
    bool open(const std::wstring& databasePath)
    {
-      return m_database->open(databasePath)
-          && m_database->execute(Schema::k_createTableSql);
+      if (!m_database || !m_database->open(databasePath))
+         return false;
+
+      if (m_database->execute(Schema::k_createTableSql))
+         return true;
+
+      m_database->close();
+      return false;
    }
 
    std::vector<RecentFile> loadAll(void)
    {
-      std::vector<RecentFile> files;
-
-      const auto statement = m_database->prepare(k_selectAllSql);
+      const auto statement = prepare(k_selectAllSql);
       if (!statement)
-         return files;
+         return {};
 
-      while (statement->step() == StepResult::Row)
+      std::vector<RecentFile> files;
+      StepResult result {StepResult::Error};
+      while ((result = statement->step()) == StepResult::Row)
          files.push_back(readFile(*statement));
 
-      return files;
+      return result == StepResult::Done ? std::move(files) : std::vector<RecentFile> {};
    }
 
    RecentFile readFile(const IStatement& statement)
@@ -101,43 +112,34 @@ struct OSqliteRecentFilesStore::Impl
               .openedUtc = statement.columnInt64(1)};
    }
 
-   // Delete-then-insert on purpose: the fresh row gets a bigger id, which is
-   // what moves the path to the front of the newest-first SELECT.
+   // SQLite's REPLACE is one atomic statement. It removes the conflicting row
+   // and inserts a fresh id, which moves the path to the newest-first front.
    bool touch(const RecentFile& file)
    {
-      removeByPath(file.filePath);
-      return insert(file);
-   }
-
-   bool insert(const RecentFile& file)
-   {
-      const auto statement = m_database->prepare(k_insertSql);
-      if (!statement)
-         return false;
-
-      statement->bindText(1, file.filePath);
-      statement->bindInt64(2, file.openedUtc);
-      return statement->step() == StepResult::Done;
+      const auto statement = prepare(k_upsertSql);
+      return statement
+          && statement->bindText(1, file.filePath)
+          && statement->bindInt64(2, file.openedUtc)
+          && statement->step() == StepResult::Done;
    }
 
    bool removeByPath(const std::wstring& filePath)
    {
-      const auto statement = m_database->prepare(k_deleteByPathSql);
-      if (!statement)
-         return false;
-
-      statement->bindText(1, filePath);
-      return statement->step() == StepResult::Done;
+      const auto statement = prepare(k_deleteByPathSql);
+      return statement
+          && statement->bindText(1, filePath)
+          && statement->step() == StepResult::Done;
    }
 
    bool trim(std::size_t capacity)
    {
-      const auto statement = m_database->prepare(k_trimSql);
-      if (!statement)
+      if (!std::in_range<std::int64_t>(capacity))
          return false;
 
-      statement->bindInt64(1, static_cast<std::int64_t>(capacity));
-      return statement->step() == StepResult::Done;
+      const auto statement = prepare(k_trimSql);
+      return statement
+          && statement->bindInt64(1, static_cast<std::int64_t>(capacity))
+          && statement->step() == StepResult::Done;
    }
 };
 

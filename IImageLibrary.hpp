@@ -33,6 +33,7 @@ SOFTWARE.
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -46,8 +47,9 @@ namespace talay::Library
    * Abstract Image Library Interface (Repository + Facade)
    *
    * The one seam the GUI talks to about the user's image library: mutations
-   * write through to persistent storage, reads answer from memory, and
-   * query() runs a LibraryFilter over the collection. How entries persist
+   * write through to persistent storage, single-path reads cost at most
+   * one indexed lookup, and query() runs a LibraryFilter over the collection
+   * (loaded from storage the first time something needs all of it). How entries persist
    * (SQLite today) and how filters match (specifications today) stay
    * implementation details behind this interface.
    *
@@ -59,7 +61,8 @@ namespace talay::Library
          virtual ~IImageLibrary() noexcept override = default;
 
          // Open (creating on first run) the backing database; false leaves an
-         // empty, non-persisting library the app can still run against.
+         // empty, non-persisting library the app can still run against. No
+         // entries are read here, so startup cost never grows with the library.
          virtual bool open(const std::wstring& databasePath) = 0;
 
          virtual bool add(const LibraryEntry& entry) = 0;
@@ -74,6 +77,10 @@ namespace talay::Library
          // Drop every entry, favorites included (the settings dialog's "reset
          // library"). The image files on disk are untouched.
          virtual bool clear(void) = 0;
+
+         // Everything the toolbar needs about one image: its favorite mark, or
+         // nullopt when it is not in the library. Never loads the collection.
+         virtual std::optional<bool> favoriteMark(const std::wstring& filePath) const = 0;
 
          virtual bool contains(const std::wstring& filePath) const = 0;
          virtual bool isFavorite(const std::wstring& filePath) const = 0;

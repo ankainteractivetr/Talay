@@ -29,9 +29,12 @@ SOFTWARE.
 
 #include "ITextFile.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace anka
 {

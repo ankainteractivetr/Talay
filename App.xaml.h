@@ -22,6 +22,13 @@ namespace winrt::Talay::implementation
 
     private:
 
+        enum class InstanceOutcome
+        {
+            OwnsChannel,
+            Forwarded,
+            Failed
+        };
+
         // Launch-mode branches (one per LaunchMode family): shell maintenance
         // exits without UI, the single-instance gate forwards later launches
         // to the running process, convert shows only the conversion dialog,
@@ -29,8 +36,10 @@ namespace winrt::Talay::implementation
         bool HandleShellMaintenance(talay::Launch::LaunchRequest const& request);
         bool RegisterShellIntegration();
         bool UnregisterShellIntegration();
-        bool ClaimOrForward(talay::Launch::LaunchRequest const& request);
-        void ClaimWhenFree();
+        InstanceOutcome CoordinateInstance(talay::Launch::LaunchRequest const& request);
+        bool ForwardToOwner(talay::Launch::LaunchRequest const& request);
+        bool ClaimWhenFree();
+        void RouteLaunch(talay::Launch::LaunchRequest const& request);
         void EnsureShellIntegration();
         void ShowConversionWindow(std::vector<std::wstring> const& files);
         void LaunchMainWindow(talay::Launch::LaunchRequest const& request);

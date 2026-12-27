@@ -96,6 +96,9 @@
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
+  <PropertyGroup>
+    <ExternalIncludePath>$(ProjectDir)libs\FreeImage;$(ExternalIncludePath)</ExternalIncludePath>
+  </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
       <PrecompiledHeader>Use</PrecompiledHeader>
@@ -103,11 +106,13 @@
       <PrecompiledHeaderOutputFile>$(IntDir)pch.pch</PrecompiledHeaderOutputFile>
       <WarningLevel>Level4</WarningLevel>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalOptions>%(AdditionalOptions) /bigobj</AdditionalOptions>
+      <ConformanceMode>true</ConformanceMode>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <AdditionalOptions>%(AdditionalOptions) /bigobj /Zc:__cplusplus /utf-8</AdditionalOptions>
+      <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
       <!-- FreeImage: header search path. (Direct2D headers — d2d1.h, dwrite.h,
            wincodec.h — ship with the Windows SDK and are already on the include
            path via the platform toolset, so no extra directory is needed.) -->
-      <AdditionalIncludeDirectories>$(ProjectDir)libs\FreeImage;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <!-- FreeImage: import library directory for the linker. -->
@@ -145,10 +150,6 @@
     <Manifest Include="app.manifest" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="framework\Core\Error\ExceptionHandler\IExceptionHandler.hpp" />
-    <ClInclude Include="framework\Core\Error\ExceptionHandler\OExceptionHandler.hpp" />
-    <ClInclude Include="framework\Core\Error\Exception\IException.hpp" />
-    <ClInclude Include="framework\Core\Error\Exception\OException.hpp" />
     <ClInclude Include="framework\Core\IO\FilePicker\IFilePicker.hpp" />
     <ClInclude Include="framework\Core\IO\FilePicker\OFilePicker.hpp" />
     <ClInclude Include="framework\GUI\Dialog\DialogRequest.hpp" />
@@ -329,8 +330,6 @@
     <Page Include="Styles\Theme.xaml" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="framework\Core\Error\ExceptionHandler\OExceptionHandler.cpp" />
-    <ClCompile Include="framework\Core\Error\Exception\OException.cpp" />
     <ClCompile Include="framework\Core\IO\FilePicker\OFilePicker.cpp" />
     <ClCompile Include="framework\GUI\Dialog\ODialogService.cpp" />
     <ClCompile Include="framework\GUI\DragDrop\OFileDropTarget.cpp" />

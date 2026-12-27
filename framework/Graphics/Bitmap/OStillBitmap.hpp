@@ -64,12 +64,12 @@ namespace anka::Graphics::Bitmap
 			// ISurfaceBitmap overrides
 			//
 
-			bool                      isAnimated(void) const override;
-			ID2D1Bitmap*              currentFrame(void) const override;
-			D2D1_SIZE_U               pixelSize(void) const override;
-			std::chrono::milliseconds currentDelay(void) const override;
-			bool                      advance(void) override;
-			void                      reset(void) override;
+			bool                      isAnimated(void) const noexcept override;
+			ID2D1Bitmap*              currentFrame(void) const noexcept override;
+			D2D1_SIZE_U               pixelSize(void) const noexcept override;
+			std::chrono::milliseconds currentDelay(void) const noexcept override;
+			bool                      advance(void) noexcept override;
+			void                      reset(void) noexcept override;
 
 		private:
 

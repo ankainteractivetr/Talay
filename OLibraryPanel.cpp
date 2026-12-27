@@ -35,21 +35,30 @@ SOFTWARE.
 #include "framework/GUI/Menu/OMenuFactory.hpp"
 #include "framework/GUI/Presentation/BitmapConversion.hpp"
 
+#include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.Foundation.h>
+#include <wil/resource.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cwctype>
+#include <deque>
 #include <filesystem>
 #include <format>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -60,6 +69,7 @@ using namespace talay::Library;
 using anka::Core::Object::ObjectIdentity;
 using anka::Core::Localization::OLocalizationService;
 using anka::Core::Paging::Pager;
+using anka::Graphics::Image::DecodedImage;
 using anka::Graphics::Image::OWicImageThumbnailer;
 using anka::GUI::Menu::MenuCommand;
 using anka::GUI::Menu::menuSeparator;
@@ -73,6 +83,7 @@ using winrt::unbox_value;
 using winrt::Windows::Foundation::DateTime;
 using winrt::Windows::Foundation::IInspectable;
 
+using winrt::Microsoft::UI::Dispatching::DispatcherQueue;
 using winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer;
 using winrt::Microsoft::UI::Xaml::FrameworkElement;
 using winrt::Microsoft::UI::Xaml::GridLength;
@@ -109,6 +120,8 @@ namespace
    constexpr int           k_debounceMs      {250};
    constexpr std::int64_t  k_secondsPerDay   {86'400};
    constexpr std::uint32_t k_thumbEdge       {200};     // decoded longest side, px
+   // Match the reel's deterministic several-page cache ceiling.
+   constexpr std::size_t   k_thumbCacheCap   {150};
    constexpr double        k_tileWidth       {150.0};
    constexpr double        k_tileImageHeight {110.0};
    constexpr double        k_starSize        {11.0};
@@ -239,6 +252,90 @@ namespace
          default: return &byDate;
       }
    }
+
+   // -------------------------------------------------------------------------
+   // Background thumbnail decoding
+   // -------------------------------------------------------------------------
+
+   // A few below-normal-priority workers over one replaceable queue: decoding
+   // a page of large photos takes seconds, which the UI thread must never pay.
+   // Results are handed to 'onDecoded' on the worker thread; an unreadable file
+   // yields an empty image. Destruction joins, waiting at most for the decodes
+   // already in flight.
+   class ThumbnailDecoder final
+   {
+      public:
+
+         using DecodedCallback = std::function<void(std::wstring path, DecodedImage image)>;
+
+         explicit ThumbnailDecoder(DecodedCallback onDecoded) :
+            m_onDecoded {std::move(onDecoded)}
+         {
+            const unsigned workers {std::clamp(std::thread::hardware_concurrency() / 2u, 1u, 4u)};
+            for (unsigned index {0}; index < workers; ++index)
+               m_workers.emplace_back([this](std::stop_token stop) { run(stop); });
+         }
+
+         ThumbnailDecoder(const ThumbnailDecoder&) = delete;
+         ThumbnailDecoder& operator=(const ThumbnailDecoder&) = delete;
+
+         // Signal every worker before any is joined, so the waits overlap.
+         ~ThumbnailDecoder() noexcept
+         {
+            for (auto& worker : m_workers)
+               worker.request_stop();
+         }
+
+         // Replace whatever is still queued: a page turned away from is not
+         // worth decoding any more.
+         void request(const std::vector<std::wstring>& paths)
+         {
+            {
+               const std::lock_guard lock {m_mutex};
+               m_queue.assign(paths.begin(), paths.end());
+            }
+            m_wake.notify_all();
+         }
+
+      private:
+
+         void run(std::stop_token stop) noexcept
+         {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            const HRESULT com {CoInitializeEx(nullptr, COINIT_MULTITHREADED)};
+            const auto leaveCom {wil::scope_exit([com] { if (SUCCEEDED(com)) CoUninitialize(); })};
+
+            while (const auto path {next(stop)})
+               process(*path);
+         }
+
+         // Blocks for work; nullopt means the decoder is shutting down.
+         std::optional<std::wstring> next(std::stop_token stop)
+         {
+            std::unique_lock lock {m_mutex};
+            if (!m_wake.wait(lock, stop, [this] { return !m_queue.empty(); }) || stop.stop_requested())
+               return std::nullopt;
+
+            std::wstring path {std::move(m_queue.front())};
+            m_queue.pop_front();
+            return path;
+         }
+
+         // A hostile file or a closing dispatcher must not end the process.
+         void process(const std::wstring& path) noexcept
+         {
+            try { m_onDecoded(path, OWicImageThumbnailer::getInstance().thumbnail(path, k_thumbEdge)); }
+            catch (...) {}
+         }
+
+         DecodedCallback             m_onDecoded;
+         std::mutex                  m_mutex;
+         std::condition_variable_any m_wake;
+         std::deque<std::wstring>    m_queue;
+
+         // Last, so the threads are joined before the state they share goes.
+         std::vector<std::jthread>   m_workers;
+   };
 }
 
 
@@ -262,6 +359,11 @@ struct OLibraryPanel::Impl
    // handlers see it and stay quiet, so one user action means one query.
    bool m_muted {false};
 
+   // An inactive (off-screen) panel does no work: whatever would have changed
+   // the view marks it stale instead, and activation catches up once.
+   bool m_active {false};
+   bool m_stale  {true};
+
    std::vector<LibraryEntry> m_results;
 
    // Slices m_results into pages; only the current page is ever rendered.
@@ -271,12 +373,25 @@ struct OLibraryPanel::Impl
    // rebuilds tiles but never re-decodes.
    std::unordered_map<std::wstring, WriteableBitmap> m_thumbCache;
 
+   // Tiles on the current page still waiting for their thumbnail, and the same
+   // paths in page order so decoding runs top to bottom.
+   std::unordered_map<std::wstring, Image> m_pendingImages;
+   std::vector<std::wstring>               m_pendingOrder;
+
+   // Decoded images arrive through the dispatcher; this token (only ever locked
+   // on the UI thread) tells a late arrival that the panel is gone.
+   std::shared_ptr<Impl*> m_self {std::make_shared<Impl*>(this)};
+
    // Menu labels resolved once — the locale is fixed for the process, so
    // per-row menu construction never re-hits the resource map.
    const std::wstring m_openLabel       {OLocalizationService::getInstance().text(L"LibMenuOpen")};
    const std::wstring m_convertLabel    {OLocalizationService::getInstance().text(L"LibMenuConvert")};
    const std::wstring m_unfavoriteLabel {OLocalizationService::getInstance().text(L"LibMenuUnfavorite")};
    const std::wstring m_removeLabel     {OLocalizationService::getInstance().text(L"LibMenuRemove")};
+
+   // Started with the first thumbnail needed. Declared last so its workers are
+   // joined before anything else here is torn down.
+   std::unique_ptr<ThumbnailDecoder> m_decoder;
 
    explicit Impl(IImageLibrary& library) :
       m_library {library}
@@ -304,7 +419,20 @@ struct OLibraryPanel::Impl
       m_pager.setPageSize(selectedPageSize());
       m_library.onChanged([this] { onLibraryChanged(); });
       applyDisplayMode();
-      refreshAll();
+   }
+
+   void setActive(bool active)
+   {
+      if (m_active == active)
+         return;
+
+      m_active = active;
+      if (!active)
+         pauseThumbnails();
+      else if (m_stale)
+         refreshAll();
+      else
+         requestThumbnails();
    }
 
    void createDebounceTimer(void)
@@ -366,9 +494,10 @@ struct OLibraryPanel::Impl
    template <typename Action>
    void withControlsMuted(Action action)
    {
-      m_muted = true;
+      const bool previous {std::exchange(m_muted, true)};
+      const auto restoreMuted {wil::scope_exit([this, previous] { m_muted = previous; })};
+
       action();
-      m_muted = false;
    }
 
    //
@@ -403,6 +532,11 @@ struct OLibraryPanel::Impl
       if (m_muted || !m_ui.tableRows)
          return;
 
+      if (!m_active) {
+         m_stale = true;
+         return;
+      }
+
       m_results = m_library.query(buildFilter());
       std::sort(m_results.begin(), m_results.end(), comparatorFor(m_ui.sortMode.SelectedIndex()));
       m_pager.setItemCount(m_results.size());
@@ -412,6 +546,10 @@ struct OLibraryPanel::Impl
 
    void refreshAll(void)
    {
+      m_stale = !m_active;
+      if (m_stale)
+         return;
+
       withControlsMuted([this] {
          rebuildFormatList();
          rebuildFolderList();
@@ -638,11 +776,15 @@ struct OLibraryPanel::Impl
    // the cached result list; switching views renders the other on demand.
    void renderActive(void)
    {
+      m_pendingImages.clear();
+      m_pendingOrder.clear();
+
       if (tableModeActive())
          renderTable();
       else
          renderThumbnails();
 
+      requestThumbnails();
       m_ui.emptyLabel.Visibility(m_results.empty() ? Visibility::Visible : Visibility::Collapsed);
       updatePagerBar();
    }
@@ -919,7 +1061,7 @@ struct OLibraryPanel::Impl
       Image image;
       image.Stretch(Stretch::Uniform);
       image.Height(k_tileImageHeight);
-      image.Source(thumbnailFor(entry.filePath));
+      bindThumbnail(image, entry.filePath);
       frame.Child(image);
       return frame;
    }
@@ -949,15 +1091,66 @@ struct OLibraryPanel::Impl
       return text;
    }
 
-   WriteableBitmap thumbnailFor(const std::wstring& path)
+   // A memoized thumbnail shows at once; otherwise the tile stays an empty
+   // frame until the background decode delivers.
+   void bindThumbnail(const Image& image, const std::wstring& path)
    {
-      if (const auto cached = m_thumbCache.find(path); cached != m_thumbCache.end())
-         return cached->second;
+      if (const auto cached = m_thumbCache.find(path); cached != m_thumbCache.end()) {
+         image.Source(cached->second);
+         return;
+      }
 
-      const auto bitmap = BitmapConversion::toWriteableBitmap(
-         OWicImageThumbnailer::getInstance().thumbnail(path, k_thumbEdge));
-      m_thumbCache.emplace(path, bitmap);
-      return bitmap;
+      m_pendingImages.insert_or_assign(path, image);
+      m_pendingOrder.push_back(path);
+   }
+
+   // Queue what the current page still lacks, replacing any older request.
+   void requestThumbnails(void)
+   {
+      std::erase_if(m_pendingOrder,
+                    [this](const std::wstring& path) { return !m_pendingImages.contains(path); });
+
+      if (!m_decoder && m_pendingOrder.empty())
+         return;
+
+      if (!m_decoder)
+         m_decoder = makeDecoder();
+
+      m_decoder->request(m_pendingOrder);
+   }
+
+   // Leave the CPU to what the user moved on to; reactivation resumes.
+   void pauseThumbnails(void)
+   {
+      if (m_decoder)
+         m_decoder->request({});
+   }
+
+   std::unique_ptr<ThumbnailDecoder> makeDecoder(void) const
+   {
+      const std::weak_ptr<Impl*> weak {m_self};
+      const DispatcherQueue queue {m_ui.nameBox.DispatcherQueue()};
+
+      return std::make_unique<ThumbnailDecoder>([weak, queue](std::wstring path, DecodedImage image) {
+         queue.TryEnqueue([weak, path = std::move(path), image = std::move(image)] {
+            if (const auto self {weak.lock()})
+               (*self)->onThumbnailDecoded(path, image);
+         });
+      });
+   }
+
+   void onThumbnailDecoded(const std::wstring& path, const DecodedImage& decoded)
+   {
+      const WriteableBitmap bitmap {BitmapConversion::toWriteableBitmap(decoded)};
+
+      if (m_thumbCache.size() >= k_thumbCacheCap)
+         m_thumbCache.clear();
+      m_thumbCache.insert_or_assign(path, bitmap);
+
+      if (const auto pending = m_pendingImages.find(path); pending != m_pendingImages.end()) {
+         pending->second.Source(bitmap);
+         m_pendingImages.erase(pending);
+      }
    }
 
    //
@@ -1053,6 +1246,11 @@ std::uint64_t OLibraryPanel::getId(void) const
 void OLibraryPanel::attach(const LibraryPanelControls& controls)
 {
    m_pImpl->attach(controls);
+}
+// -----------------------------------------------------------------------------
+void OLibraryPanel::setActive(bool active)
+{
+   m_pImpl->setActive(active);
 }
 // -----------------------------------------------------------------------------
 void OLibraryPanel::refresh(void)

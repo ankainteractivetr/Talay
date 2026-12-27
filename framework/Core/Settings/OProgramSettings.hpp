@@ -29,6 +29,7 @@ SOFTWARE.
 
 #include "IProgramSettings.hpp"
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>

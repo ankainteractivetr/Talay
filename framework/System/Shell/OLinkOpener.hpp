@@ -29,7 +29,9 @@ SOFTWARE.
 
 #include "ILinkOpener.hpp"
 
+#include <cstdint>
 #include <memory>
+#include <string>
 
 namespace anka::System::Shell
 {

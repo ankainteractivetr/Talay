@@ -32,6 +32,7 @@ SOFTWARE.
 #include <commdlg.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -83,25 +84,29 @@ namespace
 			DocumentScope(const DocumentScope& scope) = delete;
 			DocumentScope& operator=(const DocumentScope& scope) = delete;
 
-			~DocumentScope()
+			~DocumentScope() noexcept
 			{
-				if (!m_open)
-					return;
-
-				if (m_failed)
+				if (m_open)
 					AbortDoc(m_device);
-				else
-					EndDoc(m_device);
 			}
 
-			bool isOpen(void) const
+			bool isOpen(void) const noexcept
 			{
 				return m_open;
 			}
 
-			void markFailed(void)
+			void markFailed(void) noexcept
 			{
 				m_failed = true;
+			}
+
+			bool finish(void) noexcept
+			{
+				if (!m_open || m_failed)
+					return false;
+
+				m_open = false;
+				return EndDoc(m_device) > 0;
 			}
 
 		private:
@@ -110,6 +115,12 @@ namespace
 			bool m_open   {false};
 			bool m_failed {false};
 	};
+
+	PrintOutcome failedPrint(DocumentScope& document) noexcept
+	{
+		document.markFailed();
+		return PrintOutcome::Failed;
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -145,12 +156,12 @@ struct OImagePrinter::Impl
 	static PrinterChoice choosePrinter(HWND owner)
 	{
 		PRINTDLGEXW dialog {makePrinterDialog(owner)};
-		if (FAILED(PrintDlgExW(&dialog)))
-			return {.verdict = PrintOutcome::Failed};
-
+		const HRESULT result {PrintDlgExW(&dialog)};
 		const GlobalMemory mode {dialog.hDevMode};
 		const GlobalMemory names {dialog.hDevNames};
 		DeviceContext device {dialog.hDC};
+		if (FAILED(result))
+			return {.verdict = PrintOutcome::Failed};
 
 		if (dialog.dwResultAction != PD_RESULT_PRINT || !device)
 			return {.verdict = PrintOutcome::Cancelled};
@@ -178,18 +189,30 @@ struct OImagePrinter::Impl
 		return info;
 	}
 
+	static bool printable(const DecodedImage& image) noexcept
+	{
+		constexpr auto k_max {(std::numeric_limits<std::int32_t>::max)()};
+		return !image.empty() && image.width() <= static_cast<std::uint32_t>(k_max)
+			&& image.height() <= static_cast<std::uint32_t>(k_max);
+	}
+
+	static void flattenPixel(std::uint8_t* target, const std::uint8_t* source)
+	{
+		const std::uint8_t sheet {static_cast<std::uint8_t>(255 - source[3])};
+		target[0] = static_cast<std::uint8_t>(source[0] + sheet);
+		target[1] = static_cast<std::uint8_t>(source[1] + sheet);
+		target[2] = static_cast<std::uint8_t>(source[2] + sheet);
+		target[3] = 255;
+	}
+
 	// Premultiplied source over a white sheet: out = src + (255 - alpha) per
 	// channel. The premultiply invariant (channel <= alpha) keeps every sum
 	// inside a byte, so no clamping is needed.
 	static void flattenRow(std::uint8_t* target, const std::uint8_t* source, std::uint32_t width)
 	{
-		for (std::uint32_t pixel {0}; pixel < width; ++pixel, target += 4, source += 4) {
-			const std::uint8_t sheet {static_cast<std::uint8_t>(255 - source[3])};
-			target[0] = static_cast<std::uint8_t>(source[0] + sheet);
-			target[1] = static_cast<std::uint8_t>(source[1] + sheet);
-			target[2] = static_cast<std::uint8_t>(source[2] + sheet);
-			target[3] = 255;
-		}
+		for (std::uint32_t pixel {0}; pixel < width; ++pixel)
+			flattenPixel(target + static_cast<std::size_t>(pixel) * 4,
+			             source + static_cast<std::size_t>(pixel) * 4);
 	}
 
 	// Paper is opaque, so transparency is resolved against white before the
@@ -197,31 +220,47 @@ struct OImagePrinter::Impl
 	// exactly the row layout StretchDIBits expects for a 32-bit DIB.
 	static std::vector<std::byte> flattenOverWhite(const DecodedImage& image)
 	{
-		std::vector<std::byte> flat(std::size_t {image.width()} * image.height() * 4);
-		const auto* source {static_cast<const std::uint8_t*>(image.pixels())};
+		const std::size_t rowBytes {std::size_t {image.width()} * 4};
+		std::vector<std::byte> flat(rowBytes * image.height());
 		auto* target {reinterpret_cast<std::uint8_t*>(flat.data())};
 
-		for (std::uint32_t row {0}; row < image.height(); ++row)
-			flattenRow(target + std::size_t {4} * row * image.width(),
-			           source + std::size_t {row} * image.stride(), image.width());
+		for (std::uint32_t row {0}; row < image.height(); ++row) {
+			const auto source {image.bytes().subspan(std::size_t {row} * image.stride(), rowBytes)};
+			flattenRow(target + rowBytes * row, reinterpret_cast<const std::uint8_t*>(source.data()), image.width());
+		}
 
 		return flat;
+	}
+
+	static bool prepareDevice(HDC device)
+	{
+		return SetStretchBltMode(device, HALFTONE) != 0
+			&& SetBrushOrgEx(device, 0, 0, nullptr) != FALSE;
+	}
+
+	static bool stretchImage(HDC device, const DecodedImage& image,
+	                         const PageFrame& frame, const std::vector<std::byte>& pixels)
+	{
+		const BITMAPINFO info {topDownBitmapInfo(image.width(), image.height())};
+		const int copied {StretchDIBits(device, frame.x, frame.y, frame.width, frame.height,
+			0, 0, static_cast<int>(image.width()), static_cast<int>(image.height()),
+			pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY)};
+		return copied > 0;
 	}
 
 	// HALFTONE asks the driver for its best resample (a photo nearly always
 	// shrinks onto paper); the frame keeps the physical aspect on the page.
 	static bool drawImage(HDC device, const DecodedImage& image)
 	{
+		if (!device || !printable(image))
+			return false;
+
 		const std::vector<std::byte> pixels {flattenOverWhite(image)};
 		const PageFrame frame {fitCentered(image.width(), image.height(), readPageMetrics(device))};
-		SetStretchBltMode(device, HALFTONE);
-		SetBrushOrgEx(device, 0, 0, nullptr);
+		if (pixels.empty() || frame.width <= 0 || frame.height <= 0)
+			return false;
 
-		const BITMAPINFO info {topDownBitmapInfo(image.width(), image.height())};
-		const int copied {StretchDIBits(device, frame.x, frame.y, frame.width, frame.height,
-		                                0, 0, static_cast<int>(image.width()), static_cast<int>(image.height()),
-		                                pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY)};
-		return copied > 0;
+		return prepareDevice(device) && stretchImage(device, image, frame, pixels);
 	}
 
 	// One image, one page: open the job, draw, close. DocumentScope turns any
@@ -229,18 +268,15 @@ struct OImagePrinter::Impl
 	static PrintOutcome printPage(HDC device, const PrintRequest& request)
 	{
 		DocumentScope document {device, request.documentName};
-		if (!document.isOpen() || StartPage(device) <= 0) {
-			document.markFailed();
-			return PrintOutcome::Failed;
-		}
+		if (!document.isOpen() || StartPage(device) <= 0)
+			return failedPrint(document);
 
 		const bool drawn {drawImage(device, request.image)};
-		if (EndPage(device) <= 0 || !drawn) {
-			document.markFailed();
-			return PrintOutcome::Failed;
-		}
+		const bool ended {EndPage(device) > 0};
+		if (!drawn || !ended)
+			return failedPrint(document);
 
-		return PrintOutcome::Printed;
+		return document.finish() ? PrintOutcome::Printed : PrintOutcome::Failed;
 	}
 
 	PrintOutcome print(PrintRequest request) const

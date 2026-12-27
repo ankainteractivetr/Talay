@@ -29,7 +29,10 @@ SOFTWARE.
 
 #include "IFilePicker.hpp"
 
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace anka
 {

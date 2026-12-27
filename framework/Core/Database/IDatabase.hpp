@@ -65,8 +65,9 @@ namespace anka::Core::Database
          // stopping at the first failure — how a dump file is imported.
          virtual bool runScript(const std::wstring& script) = 0;
 
-         // Prepare a (possibly parameterized) statement; null on failure. The
-         // statement must not outlive this database.
+         // Prepare a (possibly parameterized) statement; null on failure. Each
+         // statement retains the connection resources it needs, so close() or
+         // facade destruction does not invalidate an already-issued statement.
          virtual std::unique_ptr<IStatement> prepare(const std::wstring& sql) = 0;
 
          // Row id handed to the most recent successful INSERT, 0 if none.

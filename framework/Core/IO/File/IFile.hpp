@@ -27,8 +27,9 @@ SOFTWARE.
 #ifndef ANKA_CORE_FILE_IFILE_HPP
 #define ANKA_CORE_FILE_IFILE_HPP
 
-#include <string>
+#include <cstddef>
 #include <filesystem>
+#include <string>
 #include <vector>
 
 #include "framework/Core/Object/IObject.hpp"

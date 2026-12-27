@@ -32,6 +32,8 @@ SOFTWARE.
 #include <cstdint>
 #include <memory>
 
+namespace anka::Graphics::Resource { class IGraphicsResourceKeeper; }
+
 namespace anka::Graphics::Bitmap
 {
 	/*
@@ -45,6 +47,8 @@ namespace anka::Graphics::Bitmap
 
 			// Singleton
 			static OBitmapFactory& getInstance();
+
+			explicit OBitmapFactory(Resource::IGraphicsResourceKeeper& resources);
 
 			OBitmapFactory(const OBitmapFactory& factory) = delete;
 			OBitmapFactory(OBitmapFactory&& factory) noexcept = delete;

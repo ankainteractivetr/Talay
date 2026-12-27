@@ -30,7 +30,10 @@ SOFTWARE.
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <new>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -61,11 +64,9 @@ namespace
       public:
 
          explicit ClipboardSession(HWND owner) :
-            m_open {openWithRetry(owner)}
-         {
-            if (m_open)
-               EmptyClipboard();
-         }
+            m_open {openWithRetry(owner)},
+            m_ready {m_open && EmptyClipboard() != FALSE}
+         {}
 
          ClipboardSession(const ClipboardSession& session) = delete;
          ClipboardSession& operator=(const ClipboardSession& session) = delete;
@@ -76,9 +77,9 @@ namespace
                CloseClipboard();
          }
 
-         bool isOpen(void) const
+         bool isReady(void) const
          {
-            return m_open;
+            return m_ready;
          }
 
       private:
@@ -96,6 +97,7 @@ namespace
          }
 
          bool m_open;
+         bool m_ready;
    };
 }
 
@@ -115,12 +117,26 @@ struct OImageClipboard::Impl
       return std::size_t {image.width()} * k_bytesPerPixel;
    }
 
+   static std::size_t pixelBytes(const DecodedImage& image)
+   {
+      return rowBytes(image) * image.height();
+   }
+
+   static bool imageFitsDib(const DecodedImage& image)
+   {
+      constexpr auto maxDimension {(std::numeric_limits<LONG>::max)()};
+      constexpr auto maxImageSize {(std::numeric_limits<DWORD>::max)()};
+      return image.width() <= static_cast<std::uint32_t>(maxDimension)
+          && image.height() <= static_cast<std::uint32_t>(maxDimension)
+          && pixelBytes(image) <= static_cast<std::size_t>(maxImageSize);
+   }
+
    // Clipboard DIBs carry straight alpha and bottom-up rows, while a
    // DecodedImage is premultiplied and top-down: one packed buffer bridges
    // both conventions and then feeds every published format.
    static std::vector<std::byte> packPixels(const DecodedImage& image)
    {
-      std::vector<std::byte> packed(rowBytes(image) * image.height());
+      std::vector<std::byte> packed(pixelBytes(image));
 
       for (std::uint32_t row {0}; row < image.height(); ++row)
          packRow(packed, image, row);
@@ -163,36 +179,64 @@ struct OImageClipboard::Impl
    // The V5 header is what carries transparency: BI_BITFIELDS plus an
    // explicit alpha mask tells paste targets the fourth byte is alpha.
    // Positive height marks the rows as bottom-up, the DIB default.
+   static void setV5Geometry(BITMAPV5HEADER& header, const DecodedImage& image)
+   {
+      header.bV5Size = sizeof(BITMAPV5HEADER);
+      header.bV5Width = static_cast<LONG>(image.width());
+      header.bV5Height = static_cast<LONG>(image.height());
+      header.bV5Planes = 1;
+      header.bV5BitCount = 32;
+      header.bV5Compression = BI_BITFIELDS;
+      header.bV5SizeImage = static_cast<DWORD>(pixelBytes(image));
+   }
+
+   static void setV5Colour(BITMAPV5HEADER& header)
+   {
+      header.bV5RedMask = 0x00FF0000;
+      header.bV5GreenMask = 0x0000FF00;
+      header.bV5BlueMask = 0x000000FF;
+      header.bV5AlphaMask = 0xFF000000;
+      header.bV5CSType = LCS_sRGB;
+      header.bV5Intent = LCS_GM_IMAGES;
+   }
+
    static BITMAPV5HEADER makeV5Header(const DecodedImage& image)
    {
-      return {
-         .bV5Size        = sizeof(BITMAPV5HEADER),
-         .bV5Width       = static_cast<LONG>(image.width()),
-         .bV5Height      = static_cast<LONG>(image.height()),
-         .bV5Planes      = 1,
-         .bV5BitCount    = 32,
-         .bV5Compression = BI_BITFIELDS,
-         .bV5SizeImage   = static_cast<DWORD>(rowBytes(image) * image.height()),
-         .bV5RedMask     = 0x00FF0000,
-         .bV5GreenMask   = 0x0000FF00,
-         .bV5BlueMask    = 0x000000FF,
-         .bV5AlphaMask   = 0xFF000000,
-         .bV5CSType      = LCS_sRGB,
-         .bV5Intent      = LCS_GM_IMAGES};
+      BITMAPV5HEADER header {};
+      setV5Geometry(header, image);
+      setV5Colour(header);
+      return header;
    }
 
    // The classic header keeps alpha-blind targets pasting; 32-bit BI_RGB is
    // the layout every legacy consumer understands.
+   static void setDibGeometry(BITMAPINFOHEADER& header, const DecodedImage& image)
+   {
+      header.biSize = sizeof(BITMAPINFOHEADER);
+      header.biWidth = static_cast<LONG>(image.width());
+      header.biHeight = static_cast<LONG>(image.height());
+      header.biPlanes = 1;
+      header.biBitCount = 32;
+      header.biCompression = BI_RGB;
+      header.biSizeImage = static_cast<DWORD>(pixelBytes(image));
+   }
+
    static BITMAPINFOHEADER makeDibHeader(const DecodedImage& image)
    {
-      return {
-         .biSize        = sizeof(BITMAPINFOHEADER),
-         .biWidth       = static_cast<LONG>(image.width()),
-         .biHeight      = static_cast<LONG>(image.height()),
-         .biPlanes      = 1,
-         .biBitCount    = 32,
-         .biCompression = BI_RGB,
-         .biSizeImage   = static_cast<DWORD>(rowBytes(image) * image.height())};
+      BITMAPINFOHEADER header {};
+      setDibGeometry(header, image);
+      return header;
+   }
+
+   template <typename Header>
+   static std::optional<std::size_t> allocationSize(std::span<const std::byte> pixels)
+   {
+      constexpr auto maximum {(std::numeric_limits<std::size_t>::max)()};
+      if (pixels.size() > maximum - sizeof(Header)) {
+         return std::nullopt;
+      }
+
+      return sizeof(Header) + pixels.size();
    }
 
    // One contiguous global block, header bytes first and pixel rows after -
@@ -200,7 +244,12 @@ struct OImageClipboard::Impl
    template <typename Header>
    static GlobalMemory toGlobal(const Header& header, std::span<const std::byte> pixels)
    {
-      GlobalMemory memory {GlobalAlloc(GMEM_MOVEABLE, sizeof(Header) + pixels.size())};
+      const auto size {allocationSize<Header>(pixels)};
+      if (!size) {
+         return {};
+      }
+
+      GlobalMemory memory {GlobalAlloc(GMEM_MOVEABLE, *size)};
 
       if (memory && fill(memory.get(), &header, sizeof(Header), pixels))
          return memory;
@@ -247,18 +296,27 @@ struct OImageClipboard::Impl
       return fullColour || legacy;
    }
 
-   bool copyImage(const DecodedImage& image, HWND owner) const
+   static bool copyValidated(const DecodedImage& image, HWND owner)
    {
-      if (image.empty())
-         return false;
-
       const std::vector<std::byte> pixels {packPixels(image)};
 
       const ClipboardSession session {owner};
-      if (!session.isOpen())
+      if (!session.isReady())
          return false;
 
       return publishFormats(image, pixels);
+   }
+
+   bool copyImage(const DecodedImage& image, HWND owner) const
+   {
+      if (image.empty() || !imageFitsDib(image))
+         return false;
+
+      try {
+         return copyValidated(image, owner);
+      } catch (const std::bad_alloc&) {
+         return false;
+      }
    }
 };
 

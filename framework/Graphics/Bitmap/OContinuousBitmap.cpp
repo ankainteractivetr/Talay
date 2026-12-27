@@ -63,6 +63,9 @@ struct OContinuousBitmap::Impl
 
 	void addFrame(ID2D1Bitmap* bitmap, std::chrono::milliseconds delay)
 	{
+		if (!bitmap)
+			return;
+
 		Frame frame;
 		frame.bitmap.copy_from(bitmap);
 		frame.delay = delay;
@@ -71,25 +74,30 @@ struct OContinuousBitmap::Impl
 
 	// Returning to the start completes one play; stop on the last frame once the
 	// requested number of plays is reached (a finite loopCount).
-	bool wrap(void)
+	bool wrap(void) noexcept
 	{
 		if (m_loopCount != 0 && ++m_loopsDone >= m_loopCount) {
 			m_finished = true;
 			return false;
 		}
+
 		m_index = 0;
 		return true;
 	}
 
-	bool advance(void)
+	bool advance(void) noexcept
 	{
-		if (m_finished || m_frames.size() <= 1) {
+		if (m_finished || m_frames.size() <= 1)
 			return false;
-		}
-		return (m_index + 1 < m_frames.size()) ? (++m_index, true) : wrap();
+
+		if (m_index + 1 >= m_frames.size())
+			return wrap();
+
+		++m_index;
+		return true;
 	}
 
-	void reset(void)
+	void reset(void) noexcept
 	{
 		m_index     = 0;
 		m_loopsDone = 0;
@@ -111,32 +119,32 @@ void OContinuousBitmap::addFrame(ID2D1Bitmap* frame, std::chrono::milliseconds d
 	m_pImpl->addFrame(frame, delay);
 }
 // -----------------------------------------------------------------------------
-bool OContinuousBitmap::isAnimated(void) const
+bool OContinuousBitmap::isAnimated(void) const noexcept
 {
 	return m_pImpl->m_frames.size() > 1;
 }
 // -----------------------------------------------------------------------------
-ID2D1Bitmap* OContinuousBitmap::currentFrame(void) const
+ID2D1Bitmap* OContinuousBitmap::currentFrame(void) const noexcept
 {
 	return m_pImpl->m_frames.empty() ? nullptr : m_pImpl->m_frames[m_pImpl->m_index].bitmap.get();
 }
 // -----------------------------------------------------------------------------
-D2D1_SIZE_U OContinuousBitmap::pixelSize(void) const
+D2D1_SIZE_U OContinuousBitmap::pixelSize(void) const noexcept
 {
 	return m_pImpl->m_size;
 }
 // -----------------------------------------------------------------------------
-std::chrono::milliseconds OContinuousBitmap::currentDelay(void) const
+std::chrono::milliseconds OContinuousBitmap::currentDelay(void) const noexcept
 {
 	return m_pImpl->m_frames.empty() ? std::chrono::milliseconds{0} : m_pImpl->m_frames[m_pImpl->m_index].delay;
 }
 // -----------------------------------------------------------------------------
-bool OContinuousBitmap::advance(void)
+bool OContinuousBitmap::advance(void) noexcept
 {
 	return m_pImpl->advance();
 }
 // -----------------------------------------------------------------------------
-void OContinuousBitmap::reset(void)
+void OContinuousBitmap::reset(void) noexcept
 {
 	m_pImpl->reset();
 }

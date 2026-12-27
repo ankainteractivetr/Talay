@@ -21,9 +21,8 @@
 #include "TalayPaths.hpp"
 
 #include <shellapi.h>
+#include <wil/resource.h>
 #include "framework/Core/IO/FilePicker/OFilePicker.hpp"
-#include "framework/Core/Error/Exception/OException.hpp"
-#include "framework/Core/Error/ExceptionHandler/OExceptionHandler.hpp"
 #include "framework/GUI/Dialog/ODialogService.hpp"
 #include "framework/Core/Localization/OLocalizationService.hpp"
 #include "framework/Graphics/Renderer/ORenderer.hpp"
@@ -55,6 +54,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <optional>
 #include <utility>
 #include <vector>
 #if __has_include("MainWindow.g.cpp")
@@ -184,16 +184,31 @@ namespace winrt::Talay::implementation
    MainWindow::MainWindow()
    {
       InitializeComponent();
+      InitializeWindowState();
+      InitializeImageFeatures();
+      InitializeCollectionFeatures();
+   }
+
+   void MainWindow::InitializeWindowState()
+   {
       ConfigureTitleBar();
       RestoreWindowBounds();
       ApplyAlwaysOnTop(m_settings->isAlwaysOnTopEnabled());
       WireWindowEvents();
       InitializeControlState();
+   }
+
+   void MainWindow::InitializeImageFeatures()
+   {
       InitializeRenderer();
       InitializeViewport();
       InitializeCursors();
       InitializeDropTarget();
       InitializeReel();
+   }
+
+   void MainWindow::InitializeCollectionFeatures()
+   {
       InitializeLibrary();
       InitializeRecentFiles();
    }
@@ -299,6 +314,7 @@ namespace winrt::Talay::implementation
 
    void MainWindow::OnWindowClosed(IInspectable const&,WindowEventArgs const&)
    {
+      m_libraryPanel->setActive(false);   // drop queued thumbnail decodes
       m_presenter->clear();
       ORenderer::getInstance().deinitialize();
 
@@ -317,25 +333,18 @@ namespace winrt::Talay::implementation
    // ── Menu — File ──────────────────────────────────────────────────────────
    winrt::fire_and_forget MainWindow::OnMenuFileOpen(IInspectable const&,RoutedEventArgs const&)
    {
+      auto lifetime {get_strong()};   // keep the window alive across the co_await
+      const auto queue {DispatcherQueue()};
+      bool failed {false};
+
       try {
-         auto lifetime {get_strong()};   // keep the window alive across the co_await
-
-         HWND hwnd {EnsureWindowHandle()};
-
-         const hstring path {co_await pickImageFile(hwnd)};
-
-         //Hop back to the UI thread — pickFile can resume us on a background thread.
-         co_await wil::resume_foreground(DispatcherQueue());
-
-         if (path.empty()) co_return;
-
-         DisplayImage(path);
-
-      } catch (const std::exception& exception) {
-         anka::Core::Error::ExceptionHandler::OExceptionHandler::getInstance().handleException(exception);
-      } catch (const std::shared_ptr<anka::Core::Error::Exception::OException>& exception) {
-         anka::Core::Error::ExceptionHandler::OExceptionHandler::getInstance().handleException(exception);
+         co_await OpenImageFromPicker(queue);
+      } catch (...) {
+         failed = true;
       }
+
+      if (failed)
+         co_await ReportPickerFailure(queue, PickerOperation::OpenImage);
    }
 
    // Shows the system file picker for supported image formats and returns the
@@ -348,6 +357,38 @@ namespace winrt::Talay::implementation
       picker.setOwner(hwnd);
       hstring path {co_await picker.pickFile(talay::Formats::supportedImageFormats())};
       co_return path;
+   }
+
+   winrt::Windows::Foundation::IAsyncAction MainWindow::OpenImageFromPicker(
+      Microsoft::UI::Dispatching::DispatcherQueue queue)
+   {
+      const hstring path {co_await pickImageFile(EnsureWindowHandle())};
+      co_await wil::resume_foreground(queue);
+
+      if (!path.empty())
+         DisplayImage(path);
+   }
+
+   winrt::Windows::Foundation::IAsyncAction MainWindow::ReportPickerFailure(
+      Microsoft::UI::Dispatching::DispatcherQueue queue,
+      PickerOperation operation)
+   {
+      try {
+         co_await wil::resume_foreground(queue);
+         ShowPickerFailure(operation);
+      } catch (...) {
+         // The dispatcher or dialog host can disappear during window teardown.
+      }
+   }
+
+   void MainWindow::ShowPickerFailure(PickerOperation operation)
+   {
+      switch (operation) {
+         case PickerOperation::OpenImage:     ReportImageOpenFailure(); return;
+         case PickerOperation::SaveImage:     ShowSaveAsResult(false);  return;
+         case PickerOperation::ImportLibrary: ShowImportResult({});     return;
+         case PickerOperation::ExportLibrary: ShowExportResult(false); return;
+      }
    }
 
    // Convert is meaningful only when an image is on screen; otherwise tell the user
@@ -475,26 +516,44 @@ namespace winrt::Talay::implementation
    // could change either while the dialog is up.
    winrt::fire_and_forget MainWindow::SaveImageAs()
    {
+      auto lifetime {get_strong()};   // keep the window alive across the co_await
+      const auto queue {DispatcherQueue()};
+      bool failed {false};
+
       try {
-         auto lifetime {get_strong()};   // keep the window alive across the co_await
-
-         const std::wstring source {m_currentImagePath};
-         const std::shared_ptr<const IPixelEffect> effect {currentEffect()};
-
-         const hstring destination {co_await pickSaveDestination()};
-
-         // Hop back to the UI thread — the picker can resume us elsewhere.
-         co_await wil::resume_foreground(DispatcherQueue());
-         if (destination.empty()) co_return;
-
-         RememberSaveFormat(std::wstring {destination});
-         ShowSaveAsResult(effect
-            ? m_saveAsPresenter->saveAsWithEffect(source, std::wstring {destination}, *effect)
-            : m_saveAsPresenter->saveAs(source, std::wstring {destination}));
-
-      } catch (const std::exception& exception) {
-         anka::Core::Error::ExceptionHandler::OExceptionHandler::getInstance().handleException(exception);
+         co_await SaveToPickedDestination(queue, m_currentImagePath, currentEffect());
+      } catch (...) {
+         failed = true;
       }
+
+      if (failed)
+         co_await ReportPickerFailure(queue, PickerOperation::SaveImage);
+   }
+
+   winrt::Windows::Foundation::IAsyncAction MainWindow::SaveToPickedDestination(
+      Microsoft::UI::Dispatching::DispatcherQueue queue,
+      std::wstring source,
+      std::shared_ptr<const IPixelEffect> effect)
+   {
+      const hstring destination {co_await pickSaveDestination()};
+      co_await wil::resume_foreground(queue);
+
+      if (!destination.empty())
+         SavePickedImage(source, std::wstring {destination}, effect);
+   }
+
+   void MainWindow::SavePickedImage(
+      std::wstring const& source,
+      std::wstring const& destination,
+      std::shared_ptr<const IPixelEffect> const& effect)
+   {
+      RememberSaveFormat(destination);
+
+      const bool succeeded {effect
+         ? m_saveAsPresenter->saveAsWithEffect(source, destination, *effect)
+         : m_saveAsPresenter->saveAs(source, destination)};
+
+      ShowSaveAsResult(succeeded);
    }
 
    // The effect on screen, or null when none is applied — the catalog only
@@ -557,38 +616,54 @@ namespace winrt::Talay::implementation
    // with the user (picker in, summary dialog out).
    winrt::fire_and_forget MainWindow::OnMenuFileImportLibrary(IInspectable const&,RoutedEventArgs const&)
    {
+      auto lifetime {get_strong()};   // keep the window alive across the co_await
+      const auto queue {DispatcherQueue()};
+      bool failed {false};
+
       try {
-         auto lifetime {get_strong()};   // keep the window alive across the co_await
-
-         const hstring path {co_await pickDumpFileToOpen()};
-
-         // Hop back to the UI thread — the picker can resume us elsewhere.
-         co_await wil::resume_foreground(DispatcherQueue());
-         if (path.empty()) co_return;
-
-         ShowImportResult(m_libraryTransfer->importFrom(std::wstring {path}));
-
-      } catch (const std::exception& exception) {
-         anka::Core::Error::ExceptionHandler::OExceptionHandler::getInstance().handleException(exception);
+         co_await ImportLibraryFromPicker(queue);
+      } catch (...) {
+         failed = true;
       }
+
+      if (failed)
+         co_await ReportPickerFailure(queue, PickerOperation::ImportLibrary);
    }
 
    winrt::fire_and_forget MainWindow::OnMenuFileExportLibrary(IInspectable const&,RoutedEventArgs const&)
    {
+      auto lifetime {get_strong()};   // keep the window alive across the co_await
+      const auto queue {DispatcherQueue()};
+      bool failed {false};
+
       try {
-         auto lifetime {get_strong()};   // keep the window alive across the co_await
-
-         const hstring path {co_await pickDumpFileToSave()};
-
-         // Hop back to the UI thread — the picker can resume us elsewhere.
-         co_await wil::resume_foreground(DispatcherQueue());
-         if (path.empty()) co_return;
-
-         ShowExportResult(m_libraryTransfer->exportTo(std::wstring {path}));
-
-      } catch (const std::exception& exception) {
-         anka::Core::Error::ExceptionHandler::OExceptionHandler::getInstance().handleException(exception);
+         co_await ExportLibraryToPicker(queue);
+      } catch (...) {
+         failed = true;
       }
+
+      if (failed)
+         co_await ReportPickerFailure(queue, PickerOperation::ExportLibrary);
+   }
+
+   winrt::Windows::Foundation::IAsyncAction MainWindow::ImportLibraryFromPicker(
+      Microsoft::UI::Dispatching::DispatcherQueue queue)
+   {
+      const hstring path {co_await pickDumpFileToOpen()};
+      co_await wil::resume_foreground(queue);
+
+      if (!path.empty())
+         ShowImportResult(m_libraryTransfer->importFrom(std::wstring {path}));
+   }
+
+   winrt::Windows::Foundation::IAsyncAction MainWindow::ExportLibraryToPicker(
+      Microsoft::UI::Dispatching::DispatcherQueue queue)
+   {
+      const hstring path {co_await pickDumpFileToSave()};
+      co_await wil::resume_foreground(queue);
+
+      if (!path.empty())
+         ShowExportResult(m_libraryTransfer->exportTo(std::wstring {path}));
    }
 
    winrt::Windows::Foundation::IAsyncOperation<hstring> MainWindow::pickDumpFileToOpen()
@@ -1171,7 +1246,22 @@ namespace winrt::Talay::implementation
    void MainWindow::OnLibHandleClick(IInspectable const&,RoutedEventArgs const&)
    {
       m_libOpen = !m_libOpen;
+      if (m_libOpen)
+         ActivateLibrary();
+      else
+         m_libraryPanel->setActive(false);
+
       AnimateLibrary(m_libOpen);
+   }
+
+   // The library is read from disk here, on the panel's first opening, never at
+   // startup; that opening is also when vanished files get swept out, once.
+   void MainWindow::ActivateLibrary()
+   {
+      m_libraryPanel->setActive(true);
+
+      if (!std::exchange(m_librarySwept, true))
+         m_libraryReconciler->pruneMissing();
    }
 
    void MainWindow::OnLibCloseClick(IInspectable const&,RoutedEventArgs const&)
@@ -1187,6 +1277,7 @@ namespace winrt::Talay::implementation
          return;
 
       m_libOpen = false;
+      m_libraryPanel->setActive(false);
       AnimateLibrary(false);
    }
 
@@ -1322,19 +1413,20 @@ namespace winrt::Talay::implementation
    }
 
    // Honour the auto-add setting: every successfully opened image lands in the
-   // library. An image already there makes add() a no-op, and the toggle sync
+   // library. One already there is not even re-read from disk, and the toggle sync
    // that follows reflects the new state on the toolbar.
    void MainWindow::AutoAddToLibrary()
    {
-      if (m_settings->isAutoAddToLibraryEnabled())
+      if (m_settings->isAutoAddToLibraryEnabled() && !m_library->contains(m_currentImagePath))
          m_library->add(buildLibraryEntry(m_currentImagePath));
    }
 
    // Reflect the opened image's library state on the toolbar toggles.
    void MainWindow::SyncLibraryToggles()
    {
-      LibAddBtn().IsChecked(m_library->contains(m_currentImagePath));
-      FavBtn().IsChecked(m_library->isFavorite(m_currentImagePath));
+      const std::optional<bool> favorite {m_library->favoriteMark(m_currentImagePath)};
+      LibAddBtn().IsChecked(favorite.has_value());
+      FavBtn().IsChecked(favorite.value_or(false));
    }
 
    // Read the file's metadata once and fan it out to the info modal, the toolbar
@@ -1470,28 +1562,40 @@ namespace winrt::Talay::implementation
    // entry requests (open / convert / unfavorite / remove) back to us.
    void MainWindow::InitializeLibrary()
    {
+      CreateImageLibrary();
+      ConfigureLibraryPanel();
+      ConfigureLibraryTransfer();
+      ConfigureLibraryReconciler();
+   }
+
+   void MainWindow::CreateImageLibrary()
+   {
       m_library = std::make_unique<OImageLibrary>(
          std::make_unique<OSqliteLibraryStore>(std::make_unique<OSqliteDatabase>()));
       m_library->open((talay::Paths::userDataDirectory() / L"Talay.library.db").wstring());
+   }
 
+   void MainWindow::ConfigureLibraryPanel()
+   {
       m_libraryPanel = std::make_unique<OLibraryPanel>(*m_library);
       m_libraryPanel->onOpenRequested([this](std::wstring const& path) { OpenFromLibrary(path); });
       m_libraryPanel->onRemoveRequested([this](std::wstring const& path) { RemoveFromLibrary(path); });
       m_libraryPanel->onConvertRequested([this](std::wstring const& path) { ConvertFromLibrary(path); });
       m_libraryPanel->onUnfavoriteRequested([this](std::wstring const& path) { UnfavoriteInLibrary(path); });
       m_libraryPanel->attach(CollectLibraryControls());
-
-      m_libraryTransfer = std::make_unique<OLibraryTransfer>(
-         *m_library, [] { return std::make_unique<OSqliteDatabase>(); });
-
-      PruneMissingLibraryEntries();
    }
 
-   // Launch the existence sweep: entries whose backing file was deleted or
+   void MainWindow::ConfigureLibraryTransfer()
+   {
+      m_libraryTransfer = std::make_unique<OLibraryTransfer>(
+         *m_library, [] { return std::make_unique<OSqliteDatabase>(); });
+   }
+
+   // Set up the existence sweep: entries whose backing file was deleted or
    // renamed since they were added stop being listed. The disk I/O runs off
    // the UI thread; the removal is marshalled back here, guarded by the
    // window's lifetime so a sweep that lands after close quietly does nothing.
-   void MainWindow::PruneMissingLibraryEntries()
+   void MainWindow::ConfigureLibraryReconciler()
    {
       m_libraryReconciler = std::make_unique<OLibraryReconciler>(
          *m_library,
@@ -1500,8 +1604,6 @@ namespace winrt::Talay::implementation
                if (weak.get()) work();
             });
          });
-
-      m_libraryReconciler->pruneMissing();
    }
 
    // ── Recent files ────────────────────────────────────────────────────────────
@@ -1700,10 +1802,11 @@ namespace winrt::Talay::implementation
    // slider write inert so it doesn't bounce back into the viewport.
    void MainWindow::SyncZoomControls(double percent)
    {
-      m_syncingZoom = true;
+      const bool previous {std::exchange(m_syncingZoom, true)};
+      const auto restoreSync {wil::scope_exit([this, previous] { m_syncingZoom = previous; })};
+
       ZoomSlider().Value(percent);
       ZoomValueText().Text(std::to_wstring(static_cast<int>(std::round(percent))) + L"%");
-      m_syncingZoom = false;
    }
 
    void MainWindow::ApplyFullscreen(bool enter)
@@ -1795,15 +1898,13 @@ namespace winrt::Talay::implementation
       return hwnd;
    }
 
-   // Returns the live window handle, or throws if it cannot be resolved so the
-   // caller (OnMenuFileOpen) can report it rather than crashing the picker.
+   // Returns the live window handle, or throws by value so the picker boundary
+   // can translate the failure into the feature's localized error dialog.
    HWND MainWindow::EnsureWindowHandle()
    {
       HWND hwnd {getHWND()};
       if (!hwnd)
-         throw std::make_shared<anka::Core::Error::Exception::OException>(
-            L"MainWindowHwndCantGetException",
-            L"Can't get MainWindow handle! Retry to open the file!",nullptr);
+         throw winrt::hresult_error {E_HANDLE, L"Unable to resolve the main window handle."};
 
       return hwnd;
    }

@@ -37,9 +37,10 @@ using anka::Graphics::Effect::LookupTable;
 LookupTable anka::Graphics::Effect::LutPresets::gamma(float exponent)
 {
    LookupTable table;
+   const float safeExponent {std::isfinite(exponent) && exponent > 0.0f ? exponent : 1.0f};
 
    for (std::size_t i {0}; i < LookupTable::k_entries; ++i)
-      table.values[i] = static_cast<std::uint8_t>(std::pow(i / 255.0f, exponent) * 255.0f + 0.5f);
+      table.values[i] = static_cast<std::uint8_t>(std::pow(i / 255.0f, safeExponent) * 255.0f + 0.5f);
 
    return table;
 }

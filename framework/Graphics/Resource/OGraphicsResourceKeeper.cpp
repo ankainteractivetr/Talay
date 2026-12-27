@@ -35,6 +35,7 @@ SOFTWARE.
 #include <winrt/base.h>
 
 #include <cstdint>
+#include <limits>
 #include <unordered_map>
 #include <utility>
 
@@ -113,7 +114,7 @@ struct OGraphicsResourceKeeper::Impl
 			IID_IWICImagingFactory, m_wicFactory.put_void()));
 	}
 
-	void releaseResources(void)
+	void releaseResources(void) noexcept
 	{
 		m_surfaces.clear();
 		m_wicFactory    = nullptr;
@@ -127,7 +128,11 @@ struct OGraphicsResourceKeeper::Impl
 
 	static bool valid(const D2D1_SIZE_U& size)
 	{
-		return size.width != 0 && size.height != 0;
+		constexpr UINT k_max {(std::numeric_limits<UINT>::max)()};
+		if (size.width == 0 || size.height == 0 || size.width > k_max / 4)
+			return false;
+
+		return size.height <= k_max / (size.width * 4);
 	}
 
 	winrt::com_ptr<IWICBitmap> createWicBitmap(const D2D1_SIZE_U& size)
@@ -152,15 +157,15 @@ struct OGraphicsResourceKeeper::Impl
 
 	bool buildTarget(const D2D1_SIZE_U& size, SurfaceTarget& target)
 	{
-		if (!m_wicFactory || !m_d2dFactory) {
+		if (!m_wicFactory || !m_d2dFactory)
 			return false;
-		}
-		auto wicBitmap    = createWicBitmap(size);
-		auto renderTarget = wicBitmap ? createWicRenderTarget(wicBitmap.get()) : nullptr;
-		if (!renderTarget) {
+
+		auto wicBitmap {createWicBitmap(size)};
+		auto renderTarget {wicBitmap ? createWicRenderTarget(wicBitmap.get()) : nullptr};
+		if (!renderTarget)
 			return false;
-		}
-		target = SurfaceTarget{ std::move(wicBitmap), std::move(renderTarget), size };
+
+		target = SurfaceTarget {std::move(wicBitmap), std::move(renderTarget), size};
 		return true;
 	}
 
@@ -176,14 +181,15 @@ struct OGraphicsResourceKeeper::Impl
 
 	bool initialize(void)
 	{
-		if (m_d2dFactory && m_dwriteFactory && m_wicFactory) {
+		if (m_d2dFactory && m_dwriteFactory && m_wicFactory)
 			return true;
-		}
+
 		releaseResources(); // ensure the com_ptr::put() calls below see null
 		if (!createD2DFactory() || !createDWriteFactory() || !createWicFactory()) {
 			releaseResources();
 			return false;
 		}
+
 		return true;
 	}
 
@@ -196,26 +202,35 @@ struct OGraphicsResourceKeeper::Impl
 	SurfaceId createSurface(const D2D1_SIZE_U& size)
 	{
 		SurfaceTarget target {};
-		if (!valid(size) || !buildTarget(size, target)) {
+		if (!valid(size) || !buildTarget(size, target))
 			return k_invalidSurface;
-		}
-		const SurfaceId id = m_nextId++;
-		m_surfaces.emplace(id, std::move(target));
-		return id;
+
+		return store(std::move(target));
+	}
+
+	SurfaceId store(SurfaceTarget target) noexcept
+	{
+		if (m_nextId == k_invalidSurface)
+			return k_invalidSurface;
+
+		const SurfaceId id {m_nextId++};
+		try { return m_surfaces.emplace(id, std::move(target)).second ? id : k_invalidSurface; }
+		catch (...) { return k_invalidSurface; }
 	}
 
 	bool resizeSurface(SurfaceId surface, const D2D1_SIZE_U& size)
 	{
-		const auto it = m_surfaces.find(surface);
-		if (it == m_surfaces.end() || !valid(size)) {
+		const auto it {m_surfaces.find(surface)};
+		if (it == m_surfaces.end() || !valid(size))
 			return false;
-		}
+
 		return buildTarget(size, it->second);
 	}
 
-	bool destroySurface(SurfaceId surface)
+	bool destroySurface(SurfaceId surface) noexcept
 	{
-		return m_surfaces.erase(surface) != 0;
+		try { return m_surfaces.erase(surface) != 0; }
+		catch (...) { return false; }
 	}
 
 	ID2D1RenderTarget* renderTarget(SurfaceId surface) const
@@ -292,7 +307,7 @@ bool OGraphicsResourceKeeper::resizeSurface(SurfaceId surface, const D2D1_SIZE_U
 	return m_pImpl->resizeSurface(surface, size);
 }
 // -----------------------------------------------------------------------------
-bool OGraphicsResourceKeeper::destroySurface(SurfaceId surface)
+bool OGraphicsResourceKeeper::destroySurface(SurfaceId surface) noexcept
 {
 	return m_pImpl->destroySurface(surface);
 }

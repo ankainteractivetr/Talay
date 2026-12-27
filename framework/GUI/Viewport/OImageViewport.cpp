@@ -60,6 +60,23 @@ namespace
    constexpr double k_wheelZoomStep {1.15};    // one notch matches the toolbar +/- step
    constexpr double k_wheelNotch    {120.0};   // WHEEL_DELTA: one detent of a classic wheel
 
+   ZoomRange normalizedRange(ZoomRange range)
+   {
+      constexpr ZoomRange defaults {};
+      range.min = std::isfinite(range.min) && range.min > 0.0 ? range.min : defaults.min;
+      range.max = std::isfinite(range.max) && range.max > 0.0 ? range.max : defaults.max;
+
+      if (range.max < range.min)
+         std::swap(range.min, range.max);
+
+      return range;
+   }
+
+   double normalizedZoom(double percent, const ZoomRange& range, double fallback)
+   {
+      return std::isfinite(percent) ? std::clamp(percent, range.min, range.max) : fallback;
+   }
+
    // How far the image point under 'anchor' slides when the content scales by
    // 'growth' about its centre: the anchor's offset from the centre stretches
    // by the growth, and the negated stretch is the pan that cancels the slide.
@@ -113,7 +130,7 @@ struct OImageViewport::Impl
    FrameworkElement::SizeChanged_revoker  m_resized {};
 
    Impl(ZoomRange range, std::unique_ptr<const IFramingPolicy> framing) :
-      m_range {range},
+      m_range {normalizedRange(range)},
       m_framing {std::move(framing)}
    {}
 
@@ -211,7 +228,7 @@ struct OImageViewport::Impl
 
    void setZoom(double percent)
    {
-      m_percent = std::clamp(percent, m_range.min, m_range.max);
+      m_percent = normalizedZoom(percent, m_range, m_percent);
       applyScale();
       clampPan();
       notifyZoom();

@@ -83,13 +83,14 @@ struct OImageFileReader::Impl
 	// Walk the chain and stop at the first backend that decodes the file.
 	ImageSequence readSequence(const std::wstring& path) const
 	{
-		ImageSequence sequence;
 		for (const auto& decoder : m_decoders) {
-			if (decoder->decode(path, sequence)) {
-				break;
-			}
+			ImageSequence candidate;
+
+			if (decoder->decode(path, candidate))
+				return candidate;
 		}
-		return sequence;
+
+		return {};
 	}
 
 	// Still-only convenience: the first frame of whatever the chain produced.

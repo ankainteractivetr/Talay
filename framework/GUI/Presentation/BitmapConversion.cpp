@@ -31,9 +31,10 @@ SOFTWARE.
 #include <robuffer.h>
 #include <winrt/Windows.Storage.Streams.h>
 
-#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 using anka::Graphics::Image::DecodedImage;
 using winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap;
@@ -41,17 +42,60 @@ using winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap;
 
 namespace
 {
-	void copyDecodedPixels(const DecodedImage& image, const WriteableBitmap& bitmap)
+	constexpr std::size_t k_bytesPerPixel {4};
+
+	std::size_t rowBytesFor(const DecodedImage& image) noexcept
+	{
+		return std::size_t {image.width()} * k_bytesPerPixel;
+	}
+
+	bool fitsCanvas(const DecodedImage& image) noexcept
+	{
+		constexpr auto k_maxCapacity {(std::numeric_limits<std::uint32_t>::max)()};
+		const std::size_t rowBytes {rowBytesFor(image)};
+		return rowBytes != 0 && image.height() <= k_maxCapacity / rowBytes;
+	}
+
+	bool validImage(const DecodedImage& image)
+	{
+		constexpr auto k_maxDimension {static_cast<std::uint32_t>((std::numeric_limits<std::int32_t>::max)())};
+		return !image.empty() && image.width() <= k_maxDimension
+			&& image.height() <= k_maxDimension && fitsCanvas(image);
+	}
+
+	void copyRow(const DecodedImage& image, std::uint8_t* target,
+	             std::size_t row, std::size_t rowBytes)
+	{
+		const std::size_t sourceOffset {row * image.stride()};
+		const auto source {image.bytes().subspan(sourceOffset, rowBytes)};
+		std::memcpy(target + row * rowBytes, source.data(), source.size());
+	}
+
+	bool copyRows(const DecodedImage& image, std::uint8_t* target, std::size_t available)
+	{
+		if (image.empty() || !target)
+			return false;
+
+		const std::size_t rowBytes {rowBytesFor(image)};
+		if (image.height() > available / rowBytes)
+			return false;
+
+		for (std::uint32_t row {0}; row < image.height(); ++row)
+			copyRow(image, target, row, rowBytes);
+
+		return true;
+	}
+
+	bool copyDecodedPixels(const DecodedImage& image, const WriteableBitmap& bitmap)
 	{
 		const auto buffer = bitmap.PixelBuffer();
 		auto access = buffer.as<::Windows::Storage::Streams::IBufferByteAccess>();
 		std::uint8_t* bytes {nullptr};
-		winrt::check_hresult(access->Buffer(&bytes));
+		if (FAILED(access->Buffer(&bytes)) || !copyRows(image, bytes, buffer.Capacity()))
+			return false;
 
-		const std::size_t available = static_cast<std::size_t>(buffer.Capacity());
-		const std::size_t produced  = static_cast<std::size_t>(image.stride()) * image.height();
-		std::memcpy(bytes, image.pixels(), (std::min)(available, produced));
 		bitmap.Invalidate();
+		return true;
 	}
 }
 
@@ -61,13 +105,11 @@ namespace
 // -----------------------------------------------------------------------------
 WriteableBitmap anka::GUI::Presentation::BitmapConversion::toWriteableBitmap(const DecodedImage& image)
 {
-	if (image.empty()) {
+	if (!validImage(image))
 		return nullptr;
-	}
 
 	WriteableBitmap bitmap(static_cast<std::int32_t>(image.width()),
 	                       static_cast<std::int32_t>(image.height()));
-	copyDecodedPixels(image, bitmap);
-	return bitmap;
+	return copyDecodedPixels(image, bitmap) ? bitmap : nullptr;
 }
 // -----------------------------------------------------------------------------

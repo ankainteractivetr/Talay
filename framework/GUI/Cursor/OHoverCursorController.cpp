@@ -72,10 +72,15 @@ struct OHoverCursorController::Impl
       m_exited = m_host.PointerExited(winrt::auto_revoke, {this, &Impl::onExited});
    }
 
-   void onMoved(const IInspectable&, const PointerRoutedEventArgs& args)
+   void onMoved(const IInspectable&, const PointerRoutedEventArgs& args) noexcept
    {
-      m_hovered = args.OriginalSource().try_as<DependencyObject>();
-      apply(resolve(m_hovered));
+      try {
+         m_hovered = args.OriginalSource().try_as<DependencyObject>();
+         apply(resolve(m_hovered));
+      } catch (...) {
+         m_hovered = nullptr;
+         apply(CursorShape::Default);
+      }
    }
 
    // Leaving the host means nothing is hovered; a move back in re-decides.
@@ -92,17 +97,25 @@ struct OHoverCursorController::Impl
       if (!hovered)
          return CursorShape::Default;
 
-      for (const std::unique_ptr<ICursorRule>& rule : m_rules)
+      for (const std::unique_ptr<ICursorRule>& rule : m_rules) {
+         if (!rule)
+            continue;
+
          if (const std::optional<CursorShape> shape {rule->resolve(hovered)})
             return *shape;
+      }
 
       return CursorShape::Default;
    }
 
-   void apply(CursorShape shape) const
+   void apply(CursorShape shape) const noexcept
    {
-      if (m_sink)
-         m_sink(shape);
+      try {
+         if (m_sink)
+            m_sink(shape);
+      } catch (...) {
+         // Event callbacks must not unwind through WinUI.
+      }
    }
 
    void refresh(void)

@@ -20,6 +20,8 @@
 #include "IEffectCatalog.hpp"
 #include "IShellIntegration.hpp"
 
+#include <winrt/Microsoft.UI.Dispatching.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -171,6 +173,7 @@ namespace winrt::Talay::implementation
         std::unique_ptr<talay::Save::ISaveAsPresenter> m_saveAsPresenter;
 
         bool m_libOpen{ false };
+        bool m_librarySwept{ false };   // existence sweep already ran this session
         bool m_reelCollapsed{ true };
         bool m_infoOpen{ false };
         bool m_fullscreen{ false };
@@ -228,7 +231,18 @@ namespace winrt::Talay::implementation
         static constexpr double k_zoomMin{ 10.0 };
         static constexpr double k_zoomMax{ 400.0 };
 
+        enum class PickerOperation
+        {
+            OpenImage,
+            SaveImage,
+            ImportLibrary,
+            ExportLibrary
+        };
+
         // Construction helpers (keep the ctor a thin orchestrator)
+        void InitializeWindowState();
+        void InitializeImageFeatures();
+        void InitializeCollectionFeatures();
         void ConfigureTitleBar();
         void RestoreWindowBounds();
         void WireWindowEvents();
@@ -265,6 +279,12 @@ namespace winrt::Talay::implementation
         void StartEmblemPulse();
 
         Windows::Foundation::IAsyncOperation<hstring> pickImageFile(HWND hwnd);
+        Windows::Foundation::IAsyncAction OpenImageFromPicker(
+            Microsoft::UI::Dispatching::DispatcherQueue queue);
+        Windows::Foundation::IAsyncAction ReportPickerFailure(
+            Microsoft::UI::Dispatching::DispatcherQueue queue,
+            PickerOperation operation);
+        void ShowPickerFailure(PickerOperation operation);
 
         // Image presentation: bring up the renderer + presenter, then decode a file
         // and hand it to the presenter, framing the viewport for the new image.
@@ -289,7 +309,11 @@ namespace winrt::Talay::implementation
         // panel controller to the library XAML controls, and route toolbar toggles
         // (favorite / add-to-library) through the repository.
         void InitializeLibrary();
-        void PruneMissingLibraryEntries();
+        void CreateImageLibrary();
+        void ConfigureLibraryPanel();
+        void ConfigureLibraryTransfer();
+        void ActivateLibrary();
+        void ConfigureLibraryReconciler();
         talay::GUI::Library::LibraryPanelControls CollectLibraryControls();
         void CollectTextFilterControls(talay::GUI::Library::LibraryPanelControls& controls);
         void CollectRangeFilterControls(talay::GUI::Library::LibraryPanelControls& controls);
@@ -317,6 +341,10 @@ namespace winrt::Talay::implementation
 
         // Library dump transfer: pickers for the .sql dump file and the
         // summary dialogs the menu handlers report back through.
+        Windows::Foundation::IAsyncAction ImportLibraryFromPicker(
+            Microsoft::UI::Dispatching::DispatcherQueue queue);
+        Windows::Foundation::IAsyncAction ExportLibraryToPicker(
+            Microsoft::UI::Dispatching::DispatcherQueue queue);
         Windows::Foundation::IAsyncOperation<hstring> pickDumpFileToOpen();
         Windows::Foundation::IAsyncOperation<hstring> pickDumpFileToSave();
         void ShowImportResult(talay::Library::Transfer::TransferSummary const& summary);
@@ -353,6 +381,14 @@ namespace winrt::Talay::implementation
         void EnsureSaveAsPresenter();
         void ReportSaveAsWithoutImage();
         winrt::fire_and_forget SaveImageAs();
+        Windows::Foundation::IAsyncAction SaveToPickedDestination(
+            Microsoft::UI::Dispatching::DispatcherQueue queue,
+            std::wstring source,
+            std::shared_ptr<const anka::Graphics::Effect::IPixelEffect> effect);
+        void SavePickedImage(
+            std::wstring const& source,
+            std::wstring const& destination,
+            std::shared_ptr<const anka::Graphics::Effect::IPixelEffect> const& effect);
         Windows::Foundation::IAsyncOperation<hstring> pickSaveDestination();
         std::vector<anka::Core::IO::SaveFileType> CollectSaveFileTypes();
         void RememberSaveFormat(std::wstring const& destinationPath);

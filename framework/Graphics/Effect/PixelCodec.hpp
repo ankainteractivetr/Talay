@@ -52,19 +52,19 @@ namespace anka::Graphics::Effect::PixelCodec
       float a;
    };
 
-   inline float toUnit(std::uint8_t value)
+   inline float toUnit(std::uint8_t value) noexcept
    {
       return value * k_byteScale;
    }
 
-   inline std::uint8_t toByte(float unit)
+   inline std::uint8_t toByte(float unit) noexcept
    {
       return static_cast<std::uint8_t>(std::clamp(unit, 0.0f, 1.0f) * 255.0f + 0.5f);
    }
 
    // Premultiplied BGRA bytes -> straight RGBA. A fully transparent pixel has
    // no colour left to recover; it stays black and the effect's offsets decide.
-   inline Rgba unpremultiply(const std::uint8_t* pixel)
+   inline Rgba unpremultiply(const std::uint8_t* pixel) noexcept
    {
       const float a {toUnit(pixel[3])};
       if (a == 0.0f)
@@ -75,7 +75,7 @@ namespace anka::Graphics::Effect::PixelCodec
 
    // Straight RGBA -> premultiplied BGRA bytes. Channels saturate before the
    // alpha weighting, so an overdriven colour clips like film, not like math.
-   inline void premultiply(const Rgba& colour, std::uint8_t* pixel)
+   inline void premultiply(const Rgba& colour, std::uint8_t* pixel) noexcept
    {
       const float a {std::clamp(colour.a, 0.0f, 1.0f)};
 
@@ -90,6 +90,9 @@ namespace anka::Graphics::Effect::PixelCodec
    template <typename PixelOperation>
    void forEachPixel(const PixelView& frame, PixelOperation operation)
    {
+      if (!frame.valid())
+         return;
+
       for (std::uint32_t y {0}; y < frame.height; ++y) {
          std::uint8_t* row {frame.pixels + static_cast<std::size_t>(y) * frame.stride};
 
@@ -103,6 +106,9 @@ namespace anka::Graphics::Effect::PixelCodec
    template <typename PixelOperation>
    void forEachPixelAt(const PixelView& frame, PixelOperation operation)
    {
+      if (!frame.valid())
+         return;
+
       for (std::uint32_t y {0}; y < frame.height; ++y) {
          std::uint8_t* row {frame.pixels + static_cast<std::size_t>(y) * frame.stride};
 

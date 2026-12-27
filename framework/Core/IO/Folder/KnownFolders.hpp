@@ -28,6 +28,7 @@ SOFTWARE.
 #define ANKA_CORE_IO_KNOWNFOLDERS_HPP
 
 #include <filesystem>
+#include <string>
 
 namespace anka::Core::IO::KnownFolders
 {

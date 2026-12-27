@@ -45,24 +45,24 @@ namespace anka::Graphics::Image
 	{
 		public:
 
-			ImageFrame() = default;
+			ImageFrame() noexcept = default;
 
-			ImageFrame(DecodedImage image, std::chrono::milliseconds delay) :
+			ImageFrame(DecodedImage image, std::chrono::milliseconds delay) noexcept :
 				m_image {std::move(image)},
 				m_delay {delay}
 			{}
 
-			bool empty(void) const
+			bool empty(void) const noexcept
 			{
 				return m_image.empty();
 			}
 
-			const DecodedImage& image(void) const
+			const DecodedImage& image(void) const noexcept
 			{
 				return m_image;
 			}
 
-			std::chrono::milliseconds delay(void) const
+			std::chrono::milliseconds delay(void) const noexcept
 			{
 				return m_delay;
 			}

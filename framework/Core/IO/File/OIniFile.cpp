@@ -28,6 +28,7 @@ SOFTWARE.
 #include "OTextFile.hpp"
 #include "OIniFile.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -170,20 +171,12 @@ struct OIniFile::Impl
 
 	bool writeToFile(const void* buffer, std::size_t size) const
 	{
-		if (isFileOpen()) {
-			return m_fileObject->write(static_cast<const char*>(buffer), size);
-		}
-
-		return false;
+		return m_fileObject->write(buffer, size);
 	}
 
 	bool appendTextToFile(const std::wstring& text) const
 	{
-		if (isFileOpen()) {
-			return m_fileObject->appendText(text);
-		}
-
-		return false;
+		return m_fileObject->appendText(text);
 	}
 
 	// Routes one trimmed line into the model: comment, section header, or pair.
@@ -192,11 +185,13 @@ struct OIniFile::Impl
 		if (isComment(line)) {
 			return;
 		}
+
 		if (isSectionHeader(line)) {
 			currentSection = sectionNameOf(line);
 			m_sections.try_emplace(currentSection);
 			return;
 		}
+
 		addPair(line, currentSection);
 	}
 
@@ -226,18 +221,58 @@ struct OIniFile::Impl
 		}
 
 		const std::wstring content {m_fileObject->readAllText()};
-		closeFile();
+		if (!closeFile()) {
+			return false;
+		}
+
 		parseContent(content);
 		return true;
 	}
 
-	void emitSection(const std::wstring& section, const std::vector<IniPair>& pairs)
+	bool emitPair(const IniPair& pair) const
 	{
-		appendTextToFile(L"[" + section + L"]\n");
-		for (const auto& [key, val] : pairs) {
-			appendTextToFile(key + L"=" + val + L"\n");
+		const auto& [key, value] {pair};
+		return appendTextToFile(key + L"=" + value + L"\n");
+	}
+
+	bool emitPairs(const std::vector<IniPair>& pairs) const
+	{
+		for (const IniPair& pair : pairs) {
+			if (!emitPair(pair)) {
+				return false;
+			}
 		}
-		appendTextToFile(L"\n");
+
+		return true;
+	}
+
+	bool emitSection(const std::wstring& section, const std::vector<IniPair>& pairs) const
+	{
+		if (!appendTextToFile(L"[" + section + L"]\n")) {
+			return false;
+		}
+		if (!emitPairs(pairs)) {
+			return false;
+		}
+
+		return appendTextToFile(L"\n");
+	}
+
+	bool emitSections(void) const
+	{
+		for (const auto& [section, pairs] : m_sections) {
+			if (!emitSection(section, pairs)) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	bool finishWrite(bool succeeded) const
+	{
+		const bool closed {closeFile()};
+		return succeeded && closed;
 	}
 
 	bool writeSections()
@@ -246,42 +281,50 @@ struct OIniFile::Impl
 			return false;
 		}
 		if (!m_fileObject->truncate()) {
-			closeFile();
+			return finishWrite(false);
+		}
+
+		return finishWrite(emitSections());
+	}
+
+	const IniPair* findPair(const std::wstring& sectionName, const std::wstring& valueName) const
+	{
+		const auto section {m_sections.find(sectionName)};
+		if (section == m_sections.end()) {
+			return nullptr;
+		}
+
+		const auto pair {std::find_if(section->second.begin(), section->second.end(),
+			[&valueName](const IniPair& item) { return item.first == valueName; })};
+		return pair == section->second.end() ? nullptr : std::addressof(*pair);
+	}
+
+	std::wstring getValue(const std::wstring& sectionName, const std::wstring& valueName) const
+	{
+		const IniPair* pair {findPair(sectionName, valueName)};
+		return pair == nullptr ? std::wstring {} : pair->second;
+	}
+
+	static bool updatePair(std::vector<IniPair>& pairs, const std::wstring& valueName,
+	                       const std::wstring& value)
+	{
+		const auto pair {std::find_if(pairs.begin(), pairs.end(),
+			[&valueName](const IniPair& item) { return item.first == valueName; })};
+		if (pair == pairs.end()) {
 			return false;
 		}
 
-		for (const auto& [section, pairs] : m_sections) {
-			emitSection(section, pairs);
-		}
-
-		closeFile();
+		pair->second = value;
 		return true;
-	}
-
-	std::wstring getValue(const std::wstring& sectionName, const std::wstring& valueName)
-	{
-		const auto it = m_sections.find(sectionName);
-		if (it == m_sections.end()) {
-			return {};
-		}
-		for (const auto& [key, val] : it->second) {
-			if (key == valueName) {
-				return val;
-			}
-		}
-		return {};
 	}
 
 	bool setValue(const std::wstring& sectionName, const std::wstring& valueName, const std::wstring& value)
 	{
 		auto& pairs = m_sections[sectionName];
-		for (auto& [key, val] : pairs) {
-			if (key == valueName) {
-				val = value;
-				return writeSections();
-			}
+		if (!updatePair(pairs, valueName, value)) {
+			pairs.emplace_back(valueName, value);
 		}
-		pairs.emplace_back(valueName, value);
+
 		return writeSections();
 	}
 

@@ -33,6 +33,8 @@ SOFTWARE.
 #include <winrt/Microsoft.Windows.ApplicationModel.Resources.h>
 #include <winrt/Microsoft.Windows.Globalization.h>
 
+#include <utility>
+
 using namespace anka::Core::Object;
 using namespace anka::Core::Localization;
 

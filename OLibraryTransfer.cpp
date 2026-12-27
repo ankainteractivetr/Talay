@@ -32,9 +32,11 @@ SOFTWARE.
 #include "framework/Core/IO/File/OTextFile.hpp"
 #include "framework/Core/Object/ObjectIdentity.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -58,6 +60,13 @@ namespace
       L" width, height, frame_count, modified_utc, added_utc, is_favorite"
       L" FROM library_entry";
 
+   void appendQuoted(std::wstring& literal, wchar_t character)
+   {
+      literal += character;
+      if (character == L'\'')
+         literal += character;
+   }
+
    // SQL text literal: wrapped in single quotes with inner quotes doubled —
    // the only escaping SQL string syntax needs.
    std::wstring quoted(const std::wstring& text)
@@ -66,11 +75,9 @@ namespace
       literal.reserve(text.size() + 2);
 
       literal += L'\'';
-      for (const wchar_t character : text) {
-         literal += character;
-         if (character == L'\'')
-            literal += character;
-      }
+      for (const wchar_t character : text)
+         appendQuoted(literal, character);
+
       literal += L'\'';
 
       return literal;
@@ -82,6 +89,12 @@ namespace
       return attributes != INVALID_FILE_ATTRIBUTES
          && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
    }
+
+   bool recordSkipped(std::size_t& counter)
+   {
+      ++counter;
+      return true;
+   }
 }
 
 
@@ -92,12 +105,14 @@ struct OLibraryTransfer::Impl
 {
    ObjectIdentity m_identity {L"LibraryTransferObject"};
 
-   IImageLibrary&  m_library;
-   DatabaseFactory m_makeDatabase;
+   IImageLibrary&    m_library;
+   DatabaseFactory   m_makeDatabase;
+   TransferFileProbe m_fileExists;
 
-   Impl(IImageLibrary& library, DatabaseFactory makeDatabase) :
+   Impl(IImageLibrary& library, DatabaseFactory makeDatabase, TransferFileProbe fileProbe) :
       m_library      {library},
-      m_makeDatabase {std::move(makeDatabase)}
+      m_makeDatabase {std::move(makeDatabase)},
+      m_fileExists   {fileProbe ? std::move(fileProbe) : fileExists}
    {}
 
    //
@@ -156,8 +171,7 @@ struct OLibraryTransfer::Impl
       if (!database)
          return summary;
 
-      mergeRows(*database, summary);
-      summary.succeeded = true;
+      summary.succeeded = mergeRows(*database, summary);
       return summary;
    }
 
@@ -180,43 +194,60 @@ struct OLibraryTransfer::Impl
       if (script.empty())
          return nullptr;
 
-      auto database = m_makeDatabase();
+      auto database = m_makeDatabase ? m_makeDatabase() : nullptr;
       if (!database || !database->open(L":memory:") || !database->runScript(script))
          return nullptr;
 
       return database;
    }
 
-   void mergeRows(IDatabase& database, TransferSummary& summary)
+   bool mergeRows(IDatabase& database, TransferSummary& summary)
    {
       const auto statement = database.prepare(k_selectRowsSql);
       if (!statement)
-         return;
+         return false;
 
-      while (statement->step() == StepResult::Row)
-         mergeEntry(readEntry(*statement), summary);
+      while (true) {
+         const StepResult result {statement->step()};
+         if (result == StepResult::Done)
+            return true;
+
+         if (result == StepResult::Error || !mergeCurrent(*statement, summary))
+            return false;
+      }
+   }
+
+   bool mergeCurrent(const IStatement& statement, TransferSummary& summary)
+   {
+      const auto entry {readEntry(statement)};
+      return entry && mergeEntry(*entry, summary);
    }
 
    // The merge policy: a path already in the library is skipped, a row whose
    // image file is gone from this machine is skipped, everything else is
    // added — which persists it through the live store and keeps its favorite
    // mark and original timestamps.
-   void mergeEntry(const LibraryEntry& entry, TransferSummary& summary)
+   bool mergeEntry(const LibraryEntry& entry, TransferSummary& summary)
    {
       if (m_library.contains(entry.filePath))
-         ++summary.skippedExisting;
-      else if (!fileExists(entry.filePath))
-         ++summary.skippedMissing;
-      else if (m_library.add(entry))
-         ++summary.imported;
+         return recordSkipped(summary.skippedExisting);
+
+      if (!m_fileExists(entry.filePath))
+         return recordSkipped(summary.skippedMissing);
+
+      if (!m_library.add(entry))
+         return false;
+
+      ++summary.imported;
+      return true;
    }
 
-   LibraryEntry readEntry(const IStatement& statement)
+   std::optional<LibraryEntry> readEntry(const IStatement& statement)
    {
       LibraryEntry entry;
       readIdentity(statement, entry);
-      readFacts(statement, entry);
-      return entry;
+      return readFacts(statement, entry)
+         ? std::optional<LibraryEntry> {std::move(entry)} : std::nullopt;
    }
 
    void readIdentity(const IStatement& statement, LibraryEntry& entry)
@@ -227,23 +258,57 @@ struct OLibraryTransfer::Impl
       entry.format   = statement.columnText(3);
    }
 
-   void readFacts(const IStatement& statement, LibraryEntry& entry)
+   template <typename Integer>
+   std::optional<Integer> unsignedColumn(const IStatement& statement, int column)
    {
-      entry.fileSizeBytes = static_cast<std::uint64_t>(statement.columnInt64(4));
-      entry.width         = static_cast<std::uint32_t>(statement.columnInt64(5));
-      entry.height        = static_cast<std::uint32_t>(statement.columnInt64(6));
-      entry.frameCount    = static_cast<std::uint32_t>(statement.columnInt64(7));
+      const std::int64_t value {statement.columnInt64(column)};
+      return std::in_range<Integer>(value)
+         ? std::optional<Integer> {static_cast<Integer>(value)} : std::nullopt;
+   }
+
+   bool readSize(const IStatement& statement, LibraryEntry& entry)
+   {
+      const auto fileSize {unsignedColumn<std::uint64_t>(statement, 4)};
+      if (!fileSize)
+         return false;
+
+      entry.fileSizeBytes = *fileSize;
+      return true;
+   }
+
+   bool readDimensions(const IStatement& statement, LibraryEntry& entry)
+   {
+      const auto width {unsignedColumn<std::uint32_t>(statement, 5)};
+      const auto height {unsignedColumn<std::uint32_t>(statement, 6)};
+      const auto frames {unsignedColumn<std::uint32_t>(statement, 7)};
+      if (!width || !height || !frames)
+         return false;
+
+      entry.width = *width;
+      entry.height = *height;
+      entry.frameCount = *frames;
+      return true;
+   }
+
+   bool readFacts(const IStatement& statement, LibraryEntry& entry)
+   {
+      if (!readSize(statement, entry) || !readDimensions(statement, entry))
+         return false;
+
       entry.modifiedUtc   = statement.columnInt64(8);
       entry.addedUtc      = statement.columnInt64(9);
       entry.isFavorite    = statement.columnInt64(10) != 0;
+      return true;
    }
 };
 
 // -----------------------------------------------------------------------------
 // OLibraryTransfer Implementation
 // -----------------------------------------------------------------------------
-OLibraryTransfer::OLibraryTransfer(IImageLibrary& library, DatabaseFactory makeDatabase) :
-   m_pImpl {std::make_unique<Impl>(library, std::move(makeDatabase))}
+OLibraryTransfer::OLibraryTransfer(IImageLibrary& library,
+                                   DatabaseFactory makeDatabase,
+                                   TransferFileProbe fileProbe) :
+   m_pImpl {std::make_unique<Impl>(library, std::move(makeDatabase), std::move(fileProbe))}
 {}
 // -----------------------------------------------------------------------------
 OLibraryTransfer::~OLibraryTransfer() noexcept = default;

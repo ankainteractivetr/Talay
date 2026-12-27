@@ -59,7 +59,8 @@ namespace anka::Graphics::Print
 	// one piece of print geometry stays independently testable.
 	inline PageFrame fitCentered(std::uint32_t imageWidth, std::uint32_t imageHeight, const PageMetrics& page)
 	{
-		if (imageWidth == 0 || imageHeight == 0 || page.dpiX <= 0 || page.dpiY <= 0)
+		if (imageWidth == 0 || imageHeight == 0 || page.width <= 0 || page.height <= 0
+			|| page.dpiX <= 0 || page.dpiY <= 0)
 			return {};
 
 		const double physicalWidth  {page.width  / static_cast<double>(page.dpiX)};

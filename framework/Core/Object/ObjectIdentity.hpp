@@ -44,8 +44,8 @@ namespace anka
 			// name/id storage, so the id counter lives in exactly one place.
 			//
 			// Identity is per-instance: a copy is a *new* object and gets a fresh
-			// id, while a move carries the existing id (and name) across. This
-			// preserves the historical OObject semantics.
+			// id. A move transfers the id and immediately gives the source a new
+			// one, so two live objects never expose the same identity.
 			class ObjectIdentity
 			{
 				public:
@@ -67,7 +67,7 @@ namespace anka
 
 					ObjectIdentity(ObjectIdentity&& other) noexcept :
 						m_name {std::move(other.m_name)},
-						m_id {other.m_id}
+						m_id {std::exchange(other.m_id, nextId())}
 					{}
 
 					ObjectIdentity& operator=(const ObjectIdentity& other)
@@ -84,7 +84,7 @@ namespace anka
 					{
 						if (this != &other) {
 							m_name = std::move(other.m_name);
-							m_id   = other.m_id;
+							m_id   = std::exchange(other.m_id, nextId());
 						}
 
 						return *this;

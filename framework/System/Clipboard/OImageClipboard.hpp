@@ -29,7 +29,9 @@ SOFTWARE.
 
 #include "IImageClipboard.hpp"
 
+#include <cstdint>
 #include <memory>
+#include <string>
 
 namespace anka::System::Clipboard
 {

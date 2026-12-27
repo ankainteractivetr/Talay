@@ -33,7 +33,9 @@ SOFTWARE.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -59,25 +61,49 @@ namespace
 	// (c = c_premul * 255 / a), rounded and clamped. a == 0 yields 0.
 	std::uint8_t unpremultiply(std::uint8_t channel, std::uint8_t alpha)
 	{
-		if (alpha == 0) {
+		if (alpha == 0)
 			return 0;
-		}
 
-		const unsigned value = (channel * 255u + alpha / 2u) / alpha;
+		const unsigned value {(channel * 255u + alpha / 2u) / alpha};
 		return static_cast<std::uint8_t>(value < 255u ? value : 255u);
+	}
+
+	void copyPixel(BYTE* destination, const std::byte* source)
+	{
+		const auto* pixel {reinterpret_cast<const std::uint8_t*>(source)};
+		destination[FI_RGBA_BLUE] = unpremultiply(pixel[0], pixel[3]);
+		destination[FI_RGBA_GREEN] = unpremultiply(pixel[1], pixel[3]);
+		destination[FI_RGBA_RED] = unpremultiply(pixel[2], pixel[3]);
+		destination[FI_RGBA_ALPHA] = pixel[3];
 	}
 
 	// Copy one BGRA scanline, undoing premultiplication. Source and destination are
 	// both byte-order BGRA; only the colour channels are scaled, alpha is verbatim.
-	void copyScanline(BYTE* dst, const std::byte* src, std::uint32_t width)
+	void copyScanline(BYTE* destination, std::span<const std::byte> source,
+	                  std::uint32_t width)
 	{
-		for (std::uint32_t x = 0; x < width; ++x, dst += 4, src += 4) {
-			const auto* in = reinterpret_cast<const std::uint8_t*>(src);
-			dst[FI_RGBA_BLUE]  = unpremultiply(in[0], in[3]);
-			dst[FI_RGBA_GREEN] = unpremultiply(in[1], in[3]);
-			dst[FI_RGBA_RED]   = unpremultiply(in[2], in[3]);
-			dst[FI_RGBA_ALPHA] = in[3];
+		for (std::uint32_t pixel {0}; pixel < width; ++pixel)
+			copyPixel(destination + pixel * 4, source.data() + pixel * 4);
+	}
+
+	bool copyRows(FIBITMAP* dib, const DecodedImage& image)
+	{
+		const std::size_t rowBytes {static_cast<std::size_t>(image.width()) * 4};
+		for (std::uint32_t row {0}; row < image.height(); ++row) {
+			BYTE* destination {FreeImage_GetScanLine(dib, static_cast<int>(image.height() - 1 - row))};
+			if (!destination)
+				return false;
+
+			copyScanline(destination, image.bytes().subspan(std::size_t {row} * image.stride(), rowBytes), image.width());
 		}
+		return true;
+	}
+
+	bool supportedDimensions(const DecodedImage& image) noexcept
+	{
+		constexpr auto k_max {(std::numeric_limits<int>::max)()};
+		return !image.empty() && image.width() <= static_cast<std::uint32_t>(k_max)
+			&& image.height() <= static_cast<std::uint32_t>(k_max);
 	}
 
 	// Build a 32-bit FreeImage bitmap from the decoded pixels. DecodedImage is
@@ -85,18 +111,14 @@ namespace
 	// (height-1-y) — that single index flips the image as it is copied.
 	ScopedDib buildBitmap(const DecodedImage& image)
 	{
-		const std::uint32_t width  = image.width();
-		const std::uint32_t height = image.height();
-		ScopedDib dib{ FreeImage_Allocate(static_cast<int>(width), static_cast<int>(height), 32) };
-		if (!dib) {
-			return ScopedDib{ nullptr };
-		}
+		if (!supportedDimensions(image))
+			return nullptr;
 
-		const auto* src = static_cast<const std::byte*>(image.pixels());
-		for (std::uint32_t y = 0; y < height; ++y) {
-			copyScanline(FreeImage_GetScanLine(dib.get(), static_cast<int>(height - 1 - y)),
-			             src + static_cast<std::size_t>(y) * image.stride(), width);
-		}
+		ScopedDib dib {FreeImage_Allocate(static_cast<int>(image.width()),
+		                                  static_cast<int>(image.height()), 32)};
+		if (!dib || !copyRows(dib.get(), image))
+			return nullptr;
+
 		return dib;
 	}
 
@@ -106,16 +128,14 @@ namespace
 	// so no format is hard-coded here.
 	ScopedDib fitToFormat(ScopedDib dib, FREE_IMAGE_FORMAT format)
 	{
-		if (FreeImage_FIFSupportsExportBPP(format, 32)) {
+		if (!dib || FreeImage_FIFSupportsExportBPP(format, 32))
 			return dib;
-		}
 
-		ScopedDib rgb{ FreeImage_ConvertTo24Bits(dib.get()) };
-		if (!rgb || FreeImage_FIFSupportsExportBPP(format, 24)) {
+		ScopedDib rgb {FreeImage_ConvertTo24Bits(dib.get())};
+		if (!rgb || FreeImage_FIFSupportsExportBPP(format, 24))
 			return rgb;
-		}
 
-		return ScopedDib{ FreeImage_ColorQuantize(rgb.get(), FIQ_WUQUANT) };
+		return ScopedDib {FreeImage_ColorQuantize(rgb.get(), FIQ_WUQUANT)};
 	}
 
 	// FreeImage chooses the codec from a filename, so an extension is turned into a
@@ -141,16 +161,14 @@ namespace
 // -----------------------------------------------------------------------------
 bool OFreeImageEncoder::encode(const DecodedImage& image, const std::wstring& path) const
 {
-	if (image.empty()) {
+	if (image.empty())
 		return false;
-	}
 
-	const FREE_IMAGE_FORMAT format = FreeImage_GetFIFFromFilenameU(path.c_str());
-	if (format == FIF_UNKNOWN || !FreeImage_FIFSupportsWriting(format)) {
+	const FREE_IMAGE_FORMAT format {FreeImage_GetFIFFromFilenameU(path.c_str())};
+	if (format == FIF_UNKNOWN || !FreeImage_FIFSupportsWriting(format))
 		return false;
-	}
 
-	ScopedDib dib = fitToFormat(buildBitmap(image), format);
+	ScopedDib dib {fitToFormat(buildBitmap(image), format)};
 	return dib && FreeImage_SaveU(format, dib.get(), path.c_str(), 0) != FALSE;
 }
 // -----------------------------------------------------------------------------
@@ -158,9 +176,8 @@ std::wstring OFreeImageEncoder::encodableFormatKey(const std::wstring& extension
 {
 	const std::wstring filename = synthesizeFilename(extension);
 	const FREE_IMAGE_FORMAT format = FreeImage_GetFIFFromFilenameU(filename.c_str());
-	if (format == FIF_UNKNOWN || !FreeImage_FIFSupportsWriting(format)) {
+	if (format == FIF_UNKNOWN || !FreeImage_FIFSupportsWriting(format))
 		return {};
-	}
 
 	return widen(FreeImage_GetFormatFromFIF(format));
 }

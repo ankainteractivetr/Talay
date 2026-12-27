@@ -28,6 +28,7 @@ SOFTWARE.
 #include "pch.h"
 #include "OBitmapFactory.hpp"
 #include "framework/Core/Object/ObjectIdentity.hpp"
+#include "framework/Graphics/Resource/IGraphicsResourceKeeper.hpp"
 #include "framework/Graphics/Resource/OGraphicsResourceKeeper.hpp"
 
 #include <d2d1.h>
@@ -46,6 +47,11 @@ using namespace anka::Core::Object;
 struct OBitmapFactory::Impl
 {
 	ObjectIdentity m_identity {L"BitmapFactoryObject"};
+	IGraphicsResourceKeeper& m_resources;
+
+	explicit Impl(IGraphicsResourceKeeper& resources) noexcept :
+		m_resources {resources}
+	{}
 
 	//
 	// IObject delegation
@@ -74,15 +80,25 @@ struct OBitmapFactory::Impl
 	// surface's target from the keeper and create the bitmap against it.
 	ID2D1RenderTarget* targetFor(SurfaceId surface) const
 	{
-		return OGraphicsResourceKeeper::getInstance().renderTarget(surface);
+		return m_resources.renderTarget(surface);
+	}
+
+	static bool validMemory(const void* pixels, std::uint32_t stride,
+	                        const D2D1_SIZE_U& size, ID2D1Bitmap** bitmap)
+	{
+		return pixels && bitmap && size.width != 0 && size.height != 0
+			&& size.width <= stride / 4;
 	}
 
 	bool createFromWicSource(SurfaceId surface, IWICBitmapSource* source, ID2D1Bitmap** bitmap)
 	{
-		ID2D1RenderTarget* target = (source && bitmap) ? targetFor(surface) : nullptr;
-		if (!target) {
+		if (bitmap)
+			*bitmap = nullptr;
+
+		ID2D1RenderTarget* target {(source && bitmap) ? targetFor(surface) : nullptr};
+		if (!target)
 			return false;
-		}
+
 		return SUCCEEDED(target->CreateBitmapFromWicBitmap(source, bitmap));
 	}
 
@@ -90,12 +106,15 @@ struct OBitmapFactory::Impl
 	// (e.g. a FreeImage FIBITMAP the caller converted/flipped to premultiplied BGRA).
 	bool createFromMemory(SurfaceId surface, const void* pixels, std::uint32_t stride, const D2D1_SIZE_U& size, ID2D1Bitmap** bitmap)
 	{
-		ID2D1RenderTarget* target = (pixels && bitmap) ? targetFor(surface) : nullptr;
-		if (!target) {
+		if (bitmap)
+			*bitmap = nullptr;
+
+		ID2D1RenderTarget* target {validMemory(pixels, stride, size, bitmap) ? targetFor(surface) : nullptr};
+		if (!target)
 			return false;
-		}
-		const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
-			D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+
+		const D2D1_BITMAP_PROPERTIES properties {D2D1::BitmapProperties(
+			D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED))};
 		return SUCCEEDED(target->CreateBitmap(size, pixels, stride, properties, bitmap));
 	}
 };
@@ -104,7 +123,11 @@ struct OBitmapFactory::Impl
 // OBitmapFactory Implementation
 // -----------------------------------------------------------------------------
 OBitmapFactory::OBitmapFactory() :
-	m_pImpl {std::make_unique<Impl>()}
+	OBitmapFactory {OGraphicsResourceKeeper::getInstance()}
+{}
+// -----------------------------------------------------------------------------
+OBitmapFactory::OBitmapFactory(IGraphicsResourceKeeper& resources) :
+	m_pImpl {std::make_unique<Impl>(resources)}
 {}
 // -----------------------------------------------------------------------------
 OBitmapFactory::~OBitmapFactory() noexcept = default;

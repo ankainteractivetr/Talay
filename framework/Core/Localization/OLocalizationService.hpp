@@ -29,7 +29,11 @@ SOFTWARE.
 
 #include "ILocalizationService.hpp"
 
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 
 namespace anka::Core::Localization
 {

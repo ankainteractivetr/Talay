@@ -31,6 +31,8 @@ SOFTWARE.
 
 #include <algorithm>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -59,11 +61,20 @@ namespace
 // -----------------------------------------------------------------------------
 struct OLibraryReconciler::Impl
 {
+   struct RemovalTarget
+   {
+      explicit RemovalTarget(IImageLibrary& imageLibrary) : library {&imageLibrary} {}
+
+      std::mutex mutex;
+      IImageLibrary* library;
+   };
+
    ObjectIdentity m_identity {L"LibraryReconcilerObject"};
 
    IImageLibrary& m_library;
    UiDispatch     m_toUiThread;
    FileProbe      m_probe;
+   std::shared_ptr<RemovalTarget> m_target;
 
    // Auto-joins on destruction, so a half-finished sweep never outlives us.
    std::jthread m_worker;
@@ -71,8 +82,15 @@ struct OLibraryReconciler::Impl
    Impl(IImageLibrary& library, UiDispatch toUiThread, FileProbe probe) :
       m_library    {library},
       m_toUiThread {std::move(toUiThread)},
-      m_probe      {probe ? std::move(probe) : fileExists}
+      m_probe      {probe ? std::move(probe) : fileExists},
+      m_target     {std::make_shared<RemovalTarget>(library)}
    {}
+
+   ~Impl()
+   {
+      const std::lock_guard lock {m_target->mutex};
+      m_target->library = nullptr;
+   }
 
    // The snapshot is taken here, on the UI thread, so the worker never reads
    // the library while another mutation is writing it.
@@ -80,7 +98,15 @@ struct OLibraryReconciler::Impl
    {
       std::vector<std::wstring> paths {m_library.allPaths()};
 
-      m_worker = std::jthread([this, paths = std::move(paths)] { sweep(paths); });
+      m_worker = std::jthread([this, paths = std::move(paths)] { sweepSafely(paths); });
+   }
+
+   // A failed best-effort probe must not escape a background thread and
+   // terminate the process.
+   void sweepSafely(const std::vector<std::wstring>& paths) noexcept
+   {
+      try { sweep(paths); }
+      catch (...) {}
    }
 
    // Worker body: the disk I/O is the only thing off the UI thread; the removal
@@ -91,7 +117,24 @@ struct OLibraryReconciler::Impl
       if (missing.empty() || !m_toUiThread)
          return;
 
-      m_toUiThread([this, missing = std::move(missing)] { m_library.removePaths(missing); });
+      const std::weak_ptr<RemovalTarget> target {m_target};
+      m_toUiThread([target, missing = std::move(missing)] { removeMissing(target, missing); });
+   }
+
+   // The dispatch can run after teardown, and library failures must not unwind
+   // through an event-loop callback.
+   static void removeMissing(const std::weak_ptr<RemovalTarget>& weakTarget,
+                             const std::vector<std::wstring>& missing) noexcept
+   {
+      try {
+         const std::shared_ptr<RemovalTarget> target {weakTarget.lock()};
+         if (!target)
+            return;
+
+         const std::lock_guard lock {target->mutex};
+         if (target->library)
+            target->library->removePaths(missing);
+      } catch (...) {}
    }
 
    std::vector<std::wstring> missingAmong(const std::vector<std::wstring>& paths) const

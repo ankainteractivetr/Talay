@@ -39,10 +39,7 @@ namespace
 {
    std::vector<std::byte> copyPixels(const DecodedImage& image)
    {
-      const auto* first {static_cast<const std::byte*>(image.pixels())};
-      const std::size_t size {static_cast<std::size_t>(image.stride()) * image.height()};
-
-      return {first, first + size};
+      return {image.bytes().begin(), image.bytes().end()};
    }
 }
 

@@ -30,7 +30,7 @@ SOFTWARE.
 namespace anka::Core::RecentFiles::Schema
 {
    // The single source of truth for the recent_file DDL. The autoincrement id
-   // doubles as the recency order: a touched path is deleted and re-inserted,
+   // doubles as the recency order: an atomic REPLACE gives a touched path a
    // so a bigger id always means "opened later" — no timestamp ties to break.
    inline constexpr const wchar_t* k_createTableSql =
       L"CREATE TABLE IF NOT EXISTS recent_file ("

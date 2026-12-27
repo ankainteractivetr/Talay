@@ -74,6 +74,11 @@ namespace talay::GUI::Library
 
          virtual void attach(const LibraryPanelControls& controls) = 0;
 
+         // Tell the panel whether it is on screen. A panel starts inactive and
+         // costs nothing while it stays so: library changes only mark it
+         // stale, and activating it is what builds (or catches up) the view.
+         virtual void setActive(bool active) = 0;
+
          // Rebuild the dynamic dropdowns (formats / folders found in the
          // library) and re-run the current filter.
          virtual void refresh(void) = 0;

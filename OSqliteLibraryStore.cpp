@@ -31,6 +31,7 @@ SOFTWARE.
 #include "framework/Core/Object/ObjectIdentity.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,6 +52,9 @@ namespace
       L"SELECT id, file_path, file_name, folder, format, file_size_bytes,"
       L" width, height, frame_count, modified_utc, added_utc, is_favorite"
       L" FROM library_entry";
+
+   constexpr const wchar_t* k_selectFavoriteSql =
+      L"SELECT is_favorite FROM library_entry WHERE file_path = ?";
 
    constexpr const wchar_t* k_insertSql =
       L"INSERT INTO library_entry (file_path, file_name, folder, format,"
@@ -99,6 +103,19 @@ struct OSqliteLibraryStore::Impl
          entries.push_back(readEntry(*statement));
 
       return entries;
+   }
+
+   std::optional<bool> favoriteMark(const std::wstring& filePath)
+   {
+      const auto statement = m_database->prepare(k_selectFavoriteSql);
+      if (!statement)
+         return std::nullopt;
+
+      statement->bindText(1, filePath);
+      if (statement->step() != StepResult::Row)
+         return std::nullopt;
+
+      return statement->columnInt64(0) != 0;
    }
 
    LibraryEntry readEntry(const IStatement& statement)
@@ -243,6 +260,11 @@ bool OSqliteLibraryStore::open(const std::wstring& databasePath)
 std::vector<LibraryEntry> OSqliteLibraryStore::loadAll(void)
 {
    return m_pImpl->loadAll();
+}
+// -----------------------------------------------------------------------------
+std::optional<bool> OSqliteLibraryStore::favoriteMark(const std::wstring& filePath)
+{
+   return m_pImpl->favoriteMark(filePath);
 }
 // -----------------------------------------------------------------------------
 std::int64_t OSqliteLibraryStore::insert(const LibraryEntry& entry)

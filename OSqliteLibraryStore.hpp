@@ -78,6 +78,8 @@ namespace talay::Library::Store
 
          std::vector<LibraryEntry> loadAll(void) override;
 
+         std::optional<bool> favoriteMark(const std::wstring& filePath) override;
+
          std::int64_t insert(const LibraryEntry& entry) override;
 
          bool removeByPath(const std::wstring& filePath) override;

@@ -29,6 +29,7 @@ SOFTWARE.
 #include "framework/System/Windows/windows.hpp"
 
 #include <shellapi.h>
+#include <wil/resource.h>
 
 #include <sstream>
 
@@ -42,15 +43,14 @@ namespace
    std::vector<std::wstring> argumentsOf(void)
    {
       int count {0};
-      wchar_t** argv {CommandLineToArgvW(GetCommandLineW(), &count)};
+      wil::unique_hlocal_ptr<wchar_t*> argv {CommandLineToArgvW(GetCommandLineW(), &count)};
       if (!argv)
          return {};
 
       std::vector<std::wstring> arguments;
       if (count > 1)
-         arguments.assign(argv + 1, argv + count);
+         arguments.assign(argv.get() + 1, argv.get() + count);
 
-      LocalFree(argv);
       return arguments;
    }
 
@@ -68,9 +68,8 @@ namespace
 }
 
 // -----------------------------------------------------------------------------
-LaunchRequest talay::Launch::parseCommandLine(void)
+LaunchRequest talay::Launch::parseArguments(std::span<const std::wstring> arguments)
 {
-   const std::vector<std::wstring> arguments {argumentsOf()};
    if (arguments.empty())
       return {};
 
@@ -80,6 +79,12 @@ LaunchRequest talay::Launch::parseCommandLine(void)
    if (arguments.front() == L"--convert")          return {LaunchMode::Convert, {arguments.begin() + 1, arguments.end()}};
 
    return {LaunchMode::OpenFile, {arguments.front()}};
+}
+// -----------------------------------------------------------------------------
+LaunchRequest talay::Launch::parseCommandLine(void)
+{
+   const std::vector<std::wstring> arguments {argumentsOf()};
+   return parseArguments(arguments);
 }
 // -----------------------------------------------------------------------------
 std::wstring talay::Launch::encodePayload(const LaunchRequest& request)

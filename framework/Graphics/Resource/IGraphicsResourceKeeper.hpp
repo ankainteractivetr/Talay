@@ -58,7 +58,7 @@ namespace anka::Graphics::Resource
 
 			virtual SurfaceId createSurface(const D2D1_SIZE_U& size) = 0;
 			virtual bool      resizeSurface(SurfaceId surface, const D2D1_SIZE_U& size) = 0;
-			virtual bool      destroySurface(SurfaceId surface) = 0;
+			virtual bool      destroySurface(SurfaceId surface) noexcept = 0;
 
 			virtual ID2D1RenderTarget* renderTarget(SurfaceId surface) const = 0;
 			virtual IWICBitmap*        wicBitmap(SurfaceId surface) const = 0;

@@ -28,6 +28,7 @@ SOFTWARE.
 #include "pch.h"
 #include "ORenderer.hpp"
 #include "framework/Core/Object/ObjectIdentity.hpp"
+#include "framework/Graphics/Resource/IGraphicsResourceKeeper.hpp"
 #include "framework/Graphics/Resource/OGraphicsResourceKeeper.hpp"
 
 #include <d2d1.h>
@@ -36,6 +37,7 @@ SOFTWARE.
 #include <winrt/base.h>
 
 #include <cstdint>
+#include <limits>
 
 using namespace anka::Graphics;
 using namespace anka::Graphics::Renderer;
@@ -53,7 +55,12 @@ struct ORenderer::Impl
 	// state here is m_active, the target selected for the current frame, valid
 	// strictly between beginDraw() and endDraw().
 	ObjectIdentity     m_identity {L"Direct2DRendererObject"};
+	IGraphicsResourceKeeper& m_resources;
 	ID2D1RenderTarget* m_active {nullptr}; // non-owning, valid within a frame
+
+	explicit Impl(IGraphicsResourceKeeper& resources) noexcept :
+		m_resources {resources}
+	{}
 
 	//
 	// IObject delegation
@@ -78,25 +85,16 @@ struct ORenderer::Impl
 	// Collaborators
 	//
 
-	IGraphicsResourceKeeper& keeper(void) const
-	{
-		return OGraphicsResourceKeeper::getInstance();
-	}
-
-	//
-	// Draw helpers (operate on the active target)
-	//
-
 	winrt::com_ptr<IDWriteTextFormat> createTextFormat(std::int32_t size) const
 	{
 		winrt::com_ptr<IDWriteTextFormat> textFormat;
-		IDWriteFactory* factory = keeper().dwriteFactory();
-		if (factory) {
-			factory->CreateTextFormat(
-				L"Segoe UI", nullptr,
-				DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-				static_cast<FLOAT>(size), L"en-us", textFormat.put());
-		}
+		IDWriteFactory* factory {m_resources.dwriteFactory()};
+		if (!factory || size <= 0)
+			return nullptr;
+
+		factory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+			DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+			static_cast<FLOAT>(size), L"en-us", textFormat.put());
 		return textFormat;
 	}
 
@@ -112,7 +110,19 @@ struct ORenderer::Impl
 		const D2D1_SIZE_F size = m_active->GetSize();
 		return D2D1::RectF(
 			static_cast<FLOAT>(xCoord), static_cast<FLOAT>(yCoord),
-			size.width, size.height);
+			 size.width, size.height);
+	}
+
+	bool validText(const std::wstring& text) const noexcept
+	{
+		return m_active && text.size() <= (std::numeric_limits<UINT32>::max)();
+	}
+
+	static bool validCopy(const D2D1_SIZE_U& size, std::uint32_t stride,
+	                      std::uint32_t capacity) noexcept
+	{
+		return size.width != 0 && size.height != 0 && size.width <= stride / 4
+			&& size.height <= capacity / stride;
 	}
 
 	//
@@ -121,21 +131,24 @@ struct ORenderer::Impl
 
 	bool initialize(void)
 	{
-		return keeper().initialize();
+		return m_resources.initialize();
 	}
 
 	bool deinitialize(void)
 	{
 		m_active = nullptr;
-		return keeper().deinitialize();
+		return m_resources.deinitialize();
 	}
 
 	bool beginDraw(SurfaceId surface)
 	{
-		m_active = keeper().renderTarget(surface);
-		if (!m_active) {
+		if (m_active)
 			return false;
-		}
+
+		m_active = m_resources.renderTarget(surface);
+		if (!m_active)
+			return false;
+
 		m_active->BeginDraw();
 		m_active->SetTransform(D2D1::Matrix3x2F::Identity());
 		return true;
@@ -143,27 +156,27 @@ struct ORenderer::Impl
 
 	bool clear(const D2D1_COLOR_F& color)
 	{
-		if (!m_active) {
+		if (!m_active)
 			return false;
-		}
+
 		m_active->Clear(color);
 		return true;
 	}
 
 	bool setTransform(const D2D1_MATRIX_3X2_F& transform)
 	{
-		if (!m_active) {
+		if (!m_active)
 			return false;
-		}
+
 		m_active->SetTransform(transform);
 		return true;
 	}
 
 	bool drawBitmap(const D2D1_RECT_F& source, const D2D1_RECT_F& destination, ID2D1Bitmap* bitmap)
 	{
-		if (!m_active || bitmap == nullptr) {
+		if (!m_active || !bitmap)
 			return false;
-		}
+
 		m_active->DrawBitmap(
 			bitmap, &destination, 1.0f,
 			D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &source);
@@ -172,14 +185,14 @@ struct ORenderer::Impl
 
 	bool drawText(const std::wstring& text, const std::int32_t xCoord, const std::int32_t yCoord, const std::int32_t size, const D2D1_COLOR_F& color)
 	{
-		if (!m_active) {
+		if (!validText(text))
 			return false;
-		}
-		const auto textFormat = createTextFormat(size);
-		const auto brush      = createBrush(color);
-		if (!textFormat || !brush) {
+
+		const auto textFormat {createTextFormat(size)};
+		const auto brush {createBrush(color)};
+		if (!textFormat || !brush)
 			return false;
-		}
+
 		m_active->DrawText(
 			text.c_str(), static_cast<UINT32>(text.size()),
 			textFormat.get(), textLayoutRect(xCoord, yCoord), brush.get());
@@ -188,22 +201,22 @@ struct ORenderer::Impl
 
 	bool endDraw(void)
 	{
-		if (!m_active) {
+		if (!m_active)
 			return false;
-		}
-		const HRESULT hr = m_active->EndDraw();
+
+		const HRESULT result {m_active->EndDraw()};
 		m_active = nullptr;
-		return SUCCEEDED(hr);
+		return SUCCEEDED(result);
 	}
 
 	bool copyPixels(SurfaceId surface, std::uint8_t* destination, std::uint32_t stride, std::uint32_t size)
 	{
-		IWICBitmap* wicBitmap = destination ? keeper().wicBitmap(surface) : nullptr;
-		if (!wicBitmap) {
+		IWICBitmap* wicBitmap {destination ? m_resources.wicBitmap(surface) : nullptr};
+		const D2D1_SIZE_U dimensions {m_resources.surfaceSize(surface)};
+		if (!wicBitmap || !validCopy(dimensions, stride, size))
 			return false;
-		}
-		const D2D1_SIZE_U dim = keeper().surfaceSize(surface);
-		const WICRect rect { 0, 0, static_cast<INT>(dim.width), static_cast<INT>(dim.height) };
+
+		const WICRect rect {0, 0, static_cast<INT>(dimensions.width), static_cast<INT>(dimensions.height)};
 		return SUCCEEDED(wicBitmap->CopyPixels(&rect, stride, size, destination));
 	}
 };
@@ -212,7 +225,11 @@ struct ORenderer::Impl
 // ORenderer Implementation
 // -----------------------------------------------------------------------------
 ORenderer::ORenderer() :
-	m_pImpl {std::make_unique<Impl>()}
+	ORenderer {OGraphicsResourceKeeper::getInstance()}
+{}
+// -----------------------------------------------------------------------------
+ORenderer::ORenderer(IGraphicsResourceKeeper& resources) :
+	m_pImpl {std::make_unique<Impl>(resources)}
 {}
 // -----------------------------------------------------------------------------
 ORenderer::~ORenderer() noexcept = default;

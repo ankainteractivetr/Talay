@@ -30,7 +30,11 @@ SOFTWARE.
 #include "IRecentFilesStore.hpp"
 #include "framework/Core/Database/IDatabase.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace anka::Core::RecentFiles
 {

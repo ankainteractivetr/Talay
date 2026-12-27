@@ -33,7 +33,14 @@ SOFTWARE.
 
 #include <algorithm>
 #include <cwctype>
+#include <limits>
+#include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 #pragma comment(lib, "Advapi32.lib")
 #pragma comment(lib, "Shell32.lib")
@@ -47,6 +54,16 @@ using namespace anka::System::Shell;
 // -----------------------------------------------------------------------------
 namespace
 {
+   struct RegistryKeyDeleter
+   {
+      void operator()(HKEY key) const noexcept
+      {
+         RegCloseKey(key);
+      }
+   };
+
+   using RegistryKey = std::unique_ptr<std::remove_pointer_t<HKEY>, RegistryKeyDeleter>;
+
    HKEY rootOf(RegistryScope scope)
    {
       return scope == RegistryScope::LocalMachine ? HKEY_LOCAL_MACHINE
@@ -62,60 +79,116 @@ namespace
       return text;
    }
 
+   bool isMissing(LSTATUS status)
+   {
+      return status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND;
+   }
+
+   RegistryKey createWritableKey(HKEY root, const std::wstring& keyPath)
+   {
+      HKEY key {nullptr};
+      const LSTATUS status {RegCreateKeyExW(root, keyPath.c_str(), 0, nullptr, 0,
+                                            KEY_SET_VALUE, nullptr, &key, nullptr)};
+      return status == ERROR_SUCCESS ? RegistryKey {key} : RegistryKey {};
+   }
+
+   RegistryKey openKey(HKEY root, const std::wstring& keyPath, REGSAM access,
+                       LSTATUS& status)
+   {
+      HKEY key {nullptr};
+      status = RegOpenKeyExW(root, keyPath.c_str(), 0, access, &key);
+      return status == ERROR_SUCCESS ? RegistryKey {key} : RegistryKey {};
+   }
+
+   std::optional<DWORD> registryByteCount(std::wstring_view data)
+   {
+      constexpr auto maximum {(std::numeric_limits<DWORD>::max)()};
+      if (data.size() > maximum / sizeof(wchar_t) - 1) {
+         return std::nullopt;
+      }
+
+      return static_cast<DWORD>((data.size() + 1) * sizeof(wchar_t));
+   }
+
+   bool setString(HKEY key, const wchar_t* valueName, const std::wstring& data, DWORD bytes)
+   {
+      const auto* raw {reinterpret_cast<const BYTE*>(data.c_str())};
+      return RegSetValueExW(key, valueName, 0, REG_SZ, raw, bytes) == ERROR_SUCCESS;
+   }
+
    // Create-or-open 'keyPath' and set one string value; nullptr value name
    // addresses the key's default value.
    bool writeValue(HKEY root, const std::wstring& keyPath,
                    const wchar_t* valueName, const std::wstring& data)
    {
-      HKEY key {nullptr};
-      if (RegCreateKeyExW(root, keyPath.c_str(), 0, nullptr, 0, KEY_SET_VALUE,
-                          nullptr, &key, nullptr) != ERROR_SUCCESS)
+      const auto bytes {registryByteCount(data)};
+      if (!bytes)
          return false;
 
-      const auto bytes {static_cast<DWORD>((data.size() + 1) * sizeof(wchar_t))};
-      const LSTATUS status {RegSetValueExW(key, valueName, 0, REG_SZ,
-                                           reinterpret_cast<const BYTE*>(data.c_str()), bytes)};
-      RegCloseKey(key);
-      return status == ERROR_SUCCESS;
+      const RegistryKey key {createWritableKey(root, keyPath)};
+      return key && setString(key.get(), valueName, data, *bytes);
    }
 
    bool deleteTree(HKEY root, const std::wstring& keyPath)
    {
       const LSTATUS status {RegDeleteTreeW(root, keyPath.c_str())};
-      return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND;
+      return status == ERROR_SUCCESS || isMissing(status);
    }
 
    bool deleteValue(HKEY root, const std::wstring& keyPath, const std::wstring& valueName)
    {
-      HKEY key {nullptr};
-      if (RegOpenKeyExW(root, keyPath.c_str(), 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
+      LSTATUS status {ERROR_SUCCESS};
+      const RegistryKey key {openKey(root, keyPath, KEY_SET_VALUE, status)};
+      if (isMissing(status))
          return true;
-
-      const LSTATUS status {RegDeleteValueW(key, valueName.c_str())};
-      RegCloseKey(key);
-      return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND;
-   }
-
-   bool keyExists(HKEY root, const std::wstring& keyPath)
-   {
-      HKEY key {nullptr};
-      if (RegOpenKeyExW(root, keyPath.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS)
+      if (!key)
          return false;
 
-      RegCloseKey(key);
-      return true;
+      status = RegDeleteValueW(key.get(), valueName.c_str());
+      return status == ERROR_SUCCESS || isMissing(status);
    }
 
-   // One string value, or empty when absent. The fixed buffer comfortably
-   // holds any command line this registrar itself writes.
-   std::wstring readValue(HKEY root, const std::wstring& keyPath, const wchar_t* valueName)
+   std::optional<DWORD> valueSize(HKEY root, const std::wstring& keyPath,
+                                  const wchar_t* valueName)
    {
-      wchar_t buffer[1024] {};
-      DWORD bytes {sizeof(buffer) - sizeof(wchar_t)};
-      if (RegGetValueW(root, keyPath.c_str(), valueName, RRF_RT_REG_SZ, nullptr, buffer, &bytes) != ERROR_SUCCESS)
-         return {};
+      DWORD bytes {0};
+      const LSTATUS status {RegGetValueW(root, keyPath.c_str(), valueName,
+                                         RRF_RT_REG_SZ, nullptr, nullptr, &bytes)};
+      return status == ERROR_SUCCESS ? std::optional<DWORD> {bytes} : std::nullopt;
+   }
 
-      return buffer;
+   std::optional<std::wstring> readSizedValue(HKEY root, const std::wstring& keyPath,
+                                               const wchar_t* valueName, DWORD size)
+   {
+      std::vector<wchar_t> buffer(size / sizeof(wchar_t) + 1, L'\0');
+      DWORD bytes {size};
+      const LSTATUS status {RegGetValueW(root, keyPath.c_str(), valueName,
+                                         RRF_RT_REG_SZ, nullptr, buffer.data(), &bytes)};
+      return status == ERROR_SUCCESS ? std::optional<std::wstring> {buffer.data()} : std::nullopt;
+   }
+
+   std::optional<std::wstring> readValue(HKEY root, const std::wstring& keyPath,
+                                          const wchar_t* valueName)
+   {
+      const auto size {valueSize(root, keyPath, valueName)};
+      if (!size)
+         return std::nullopt;
+
+      return readSizedValue(root, keyPath, valueName, *size);
+   }
+
+   bool valueEquals(HKEY root, const std::wstring& keyPath, const wchar_t* valueName,
+                    const std::wstring& expected)
+   {
+      const auto actual {readValue(root, keyPath, valueName)};
+      return actual && *actual == expected;
+   }
+
+   bool optionalValueMatches(HKEY root, const std::wstring& keyPath,
+                             const wchar_t* valueName, const std::wstring& expected)
+   {
+      const auto actual {readValue(root, keyPath, valueName)};
+      return expected.empty() ? !actual : actual && *actual == expected;
    }
 
    // Tell Explorer the association landscape changed, so menus and icons
@@ -143,6 +216,54 @@ namespace
    {
       return classesPath(L"SystemFileAssociations\\" + lowered(extension) + L"\\shell\\" + verbId);
    }
+
+   bool isExtension(std::wstring_view extension)
+   {
+      return extension.size() > 1 && extension.front() == L'.';
+   }
+
+   template <typename Spec, typename Predicate>
+   bool allExtensions(const Spec& spec, Predicate predicate)
+   {
+      return !spec.extensions.empty()
+          && std::all_of(spec.extensions.begin(), spec.extensions.end(), std::move(predicate));
+   }
+
+   bool validAssociationIdentity(const AssociationSpec& spec)
+   {
+      return !spec.applicationName.empty() && !spec.progId.empty()
+          && allExtensions(spec, isExtension);
+   }
+
+   bool validAssociation(const AssociationSpec& spec)
+   {
+      return validAssociationIdentity(spec) && !spec.friendlyName.empty()
+          && !spec.openCommand.empty();
+   }
+
+   bool validVerbIdentity(const VerbSpec& spec)
+   {
+      return !spec.verbId.empty() && allExtensions(spec, isExtension);
+   }
+
+   bool validVerb(const VerbSpec& spec)
+   {
+      return validVerbIdentity(spec) && !spec.caption.empty() && !spec.command.empty();
+   }
+
+   bool writeOptionalValue(HKEY root, const std::wstring& keyPath,
+                           const std::wstring& valueName, const std::wstring& data)
+   {
+      return data.empty() ? deleteValue(root, keyPath, valueName)
+                          : writeValue(root, keyPath, valueName.c_str(), data);
+   }
+
+   bool writeOptionalDefault(HKEY root, const std::wstring& keyPath,
+                             const std::wstring& data)
+   {
+      return data.empty() ? deleteTree(root, keyPath)
+                          : writeValue(root, keyPath, nullptr, data);
+   }
 }
 
 // -----------------------------------------------------------------------------
@@ -156,12 +277,10 @@ struct OShellRegistrar::Impl
    bool writeProgId(const AssociationSpec& spec) const
    {
       HKEY root {rootOf(spec.scope)};
-      bool ok {writeValue(root, classesPath(spec.progId), nullptr, spec.friendlyName)};
-
-      if (!spec.iconResource.empty())
-         ok = writeValue(root, classesPath(spec.progId + L"\\DefaultIcon"), nullptr, spec.iconResource) && ok;
-
-      return writeValue(root, classesPath(spec.progId + L"\\shell\\open\\command"), nullptr, spec.openCommand) && ok;
+      const std::wstring base {classesPath(spec.progId)};
+      bool ok {writeValue(root, base, nullptr, spec.friendlyName)};
+      ok = writeOptionalDefault(root, base + L"\\DefaultIcon", spec.iconResource) && ok;
+      return writeValue(root, base + L"\\shell\\open\\command", nullptr, spec.openCommand) && ok;
    }
 
    // Each extension lists the ProgId among its "Open with" candidates.
@@ -200,6 +319,9 @@ struct OShellRegistrar::Impl
 
    bool registerOpenWith(const AssociationSpec& spec) const
    {
+      if (!validAssociation(spec))
+         return false;
+
       bool ok {writeProgId(spec)};
       ok = writeOpenWithLists(spec) && ok;
       ok = writeCapabilities(spec) && ok;
@@ -224,6 +346,9 @@ struct OShellRegistrar::Impl
    // not Software\<app> itself -- the application may keep other state there.
    bool unregisterOpenWith(const AssociationSpec& spec) const
    {
+      if (!validAssociationIdentity(spec))
+         return false;
+
       HKEY root {rootOf(spec.scope)};
       bool ok {deleteTree(root, classesPath(spec.progId))};
 
@@ -235,11 +360,54 @@ struct OShellRegistrar::Impl
       return ok;
    }
 
-   // The ProgId key is the one artefact every registration writes, so its
-   // presence is the truth about "are we registered".
+   bool progIdMatches(const AssociationSpec& spec) const
+   {
+      HKEY root {rootOf(spec.scope)};
+      const std::wstring base {classesPath(spec.progId)};
+      return valueEquals(root, base, nullptr, spec.friendlyName)
+          && valueEquals(root, base + L"\\shell\\open\\command", nullptr, spec.openCommand)
+          && optionalValueMatches(root, base + L"\\DefaultIcon", nullptr, spec.iconResource);
+   }
+
+   bool openWithListsMatch(const AssociationSpec& spec) const
+   {
+      HKEY root {rootOf(spec.scope)};
+      return allExtensions(spec, [&](const std::wstring& extension) {
+         return valueEquals(root, classesPath(lowered(extension) + L"\\OpenWithProgids"),
+                            spec.progId.c_str(), L"");
+      });
+   }
+
+   bool capabilitiesMatch(const AssociationSpec& spec) const
+   {
+      HKEY root {rootOf(spec.scope)};
+      const std::wstring base {capabilitiesPath(spec.applicationName)};
+      return valueEquals(root, base, L"ApplicationName", spec.applicationName)
+          && valueEquals(root, base, L"ApplicationDescription", spec.applicationDescription)
+          && capabilityAssociationsMatch(root, base, spec);
+   }
+
+   static bool capabilityAssociationsMatch(HKEY root, const std::wstring& base,
+                                            const AssociationSpec& spec)
+   {
+      return allExtensions(spec, [&](const std::wstring& extension) {
+         return valueEquals(root, base + L"\\FileAssociations", lowered(extension).c_str(), spec.progId);
+      });
+   }
+
+   bool registeredApplicationMatches(const AssociationSpec& spec) const
+   {
+      return valueEquals(rootOf(spec.scope), L"Software\\RegisteredApplications",
+                         spec.applicationName.c_str(), capabilitiesPath(spec.applicationName));
+   }
+
    bool isOpenWithRegistered(const AssociationSpec& spec) const
    {
-      return keyExists(rootOf(spec.scope), classesPath(spec.progId));
+      if (!validAssociation(spec))
+         return false;
+
+      return progIdMatches(spec) && openWithListsMatch(spec)
+          && capabilitiesMatch(spec) && registeredApplicationMatches(spec);
    }
 
    // MultiSelectModel = Player lifts Explorer's default 15-item cap, so large
@@ -251,15 +419,15 @@ struct OShellRegistrar::Impl
 
       bool ok {writeValue(root, base, nullptr, spec.caption)};
       ok = writeValue(root, base, L"MultiSelectModel", L"Player") && ok;
-
-      if (!spec.iconResource.empty())
-         ok = writeValue(root, base, L"Icon", spec.iconResource) && ok;
-
+      ok = writeOptionalValue(root, base, L"Icon", spec.iconResource) && ok;
       return writeValue(root, base + L"\\command", nullptr, spec.command) && ok;
    }
 
    bool registerVerb(const VerbSpec& spec) const
    {
+      if (!validVerb(spec))
+         return false;
+
       bool ok {true};
       for (const std::wstring& extension : spec.extensions)
          ok = writeVerbFor(extension, spec) && ok;
@@ -270,6 +438,9 @@ struct OShellRegistrar::Impl
 
    bool unregisterVerb(const VerbSpec& spec) const
    {
+      if (!validVerbIdentity(spec))
+         return false;
+
       bool ok {true};
       for (const std::wstring& extension : spec.extensions)
          ok = deleteTree(rootOf(spec.scope), verbPath(extension, spec.verbId)) && ok;
@@ -278,15 +449,24 @@ struct OShellRegistrar::Impl
       return ok;
    }
 
-   // The first extension's command stands for the whole registration: every
-   // extension is written in one go, so they never diverge.
+   bool verbMatches(const std::wstring& extension, const VerbSpec& spec) const
+   {
+      HKEY root {rootOf(spec.scope)};
+      const std::wstring base {verbPath(extension, spec.verbId)};
+      return valueEquals(root, base, nullptr, spec.caption)
+          && valueEquals(root, base, L"MultiSelectModel", L"Player")
+          && optionalValueMatches(root, base, L"Icon", spec.iconResource)
+          && valueEquals(root, base + L"\\command", nullptr, spec.command);
+   }
+
    bool isVerbRegistered(const VerbSpec& spec) const
    {
-      if (spec.extensions.empty())
+      if (!validVerb(spec))
          return false;
 
-      const std::wstring base {verbPath(spec.extensions.front(), spec.verbId)};
-      return readValue(rootOf(spec.scope), base + L"\\command", nullptr) == spec.command;
+      return allExtensions(spec, [&](const std::wstring& extension) {
+         return verbMatches(extension, spec);
+      });
    }
 };
 

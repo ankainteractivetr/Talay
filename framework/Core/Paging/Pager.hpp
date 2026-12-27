@@ -117,7 +117,7 @@ namespace anka::Core::Paging
 
          std::size_t pageCount(void) const
          {
-            return std::max<std::size_t>((m_itemCount + m_pageSize - 1) / m_pageSize, 1);
+            return m_itemCount == 0 ? 1 : 1 + (m_itemCount - 1) / m_pageSize;
          }
 
          // Explicit template arguments keep windows.h's min/max macros from
@@ -130,7 +130,10 @@ namespace anka::Core::Paging
          // One past the last item of the page, never beyond the list.
          std::size_t endItem(void) const
          {
-            return std::min<std::size_t>(firstItem() + m_pageSize, m_itemCount);
+            const std::size_t first {firstItem()};
+            const std::size_t remaining {m_itemCount - first};
+
+            return first + std::min<std::size_t>(m_pageSize, remaining);
          }
 
          std::size_t itemsOnPage(void) const

@@ -28,6 +28,9 @@ SOFTWARE.
 #include "framework/Core/Object/ObjectIdentity.hpp"
 #include "OFilePicker.hpp"
 
+#include <algorithm>
+#include <string_view>
+
 // IInitializeWithWindow is declared in <Shobjidl.h>, but that header also pulls
 // in shell interfaces (IShellLibrary, ...) whose IID_PPV_ARGS templates use an
 // unqualified IUnknown. With winrt's IUnknown in scope (leaked transitively via
@@ -46,6 +49,26 @@ using namespace winrt;
 using namespace winrt::Windows::Foundation;
 using namespace winrt::Windows::Storage;
 using namespace winrt::Windows::Storage::Pickers;
+
+namespace
+{
+	bool isFileExtension(std::wstring_view extension)
+	{
+		return extension == L"*" || (extension.size() > 1 && extension.front() == L'.');
+	}
+
+	bool isSaveType(std::wstring_view name, std::wstring_view extension)
+	{
+		return !name.empty() && extension != L"*" && isFileExtension(extension);
+	}
+
+	bool hasSaveType(const std::vector<SaveFileType>& types)
+	{
+		return std::any_of(types.begin(), types.end(), [](const SaveFileType& type) {
+			return isSaveType(type.typeName, type.extension);
+		});
+	}
+}
 
 // -----------------------------------------------------------------------------
 // OFilePicker::Impl Definition
@@ -80,6 +103,10 @@ struct OFilePicker::Impl
 	// IInspectable lets one anchor serve both the open and the save picker.
 	void anchorToOwner(const winrt::Windows::Foundation::IInspectable& picker) const
 	{
+		if (m_owner == nullptr) {
+			throw_hresult(E_HANDLE);
+		}
+
 		check_hresult(picker.as<::IInitializeWithWindow>()->Initialize(m_owner));
 	}
 
@@ -87,12 +114,13 @@ struct OFilePicker::Impl
 	static void applyFilters(const FileOpenPicker& picker, const std::vector<std::wstring>& formats)
 	{
 		auto filter = picker.FileTypeFilter();
-		if (formats.empty()) {
-			filter.Append(L"*");
-			return;
-		}
 		for (const auto& format : formats) {
-			filter.Append(hstring {format});
+			if (isFileExtension(format)) {
+				filter.Append(hstring {format});
+			}
+		}
+		if (filter.Size() == 0) {
+			filter.Append(L"*");
 		}
 	}
 
@@ -135,6 +163,10 @@ struct OFilePicker::Impl
 	                                      const std::wstring& extension,
 	                                      const std::wstring& suggestedName)
 	{
+		if (!isSaveType(typeName, extension)) {
+			co_return hstring {};
+		}
+
 		FileSavePicker picker {makeSavePicker(typeName, extension, suggestedName)};
 
 		StorageFile file {co_await picker.PickSaveFileAsync()};
@@ -148,6 +180,10 @@ struct OFilePicker::Impl
 	static void applyTypeChoices(const FileSavePicker& picker, const std::vector<SaveFileType>& types)
 	{
 		for (const auto& type : types) {
+			if (!isSaveType(type.typeName, type.extension)) {
+				continue;
+			}
+
 			picker.FileTypeChoices().Insert(hstring {type.typeName},
 			                                winrt::single_threaded_vector<hstring>({hstring {type.extension}}));
 		}
@@ -169,7 +205,7 @@ struct OFilePicker::Impl
 	{
 		// No offerable type = nothing the dialog could enforce; treat as cancel
 		// (an empty FileTypeChoices would throw E_INVALIDARG).
-		if (types.empty())
+		if (!hasSaveType(types))
 			co_return hstring {};
 
 		FileSavePicker picker {makeMultiTypeSavePicker(types, suggestedName)};

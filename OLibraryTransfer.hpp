@@ -33,13 +33,18 @@ SOFTWARE.
 
 #include <functional>
 #include <memory>
+#include <string>
 
 namespace talay::Library::Transfer
 {
    // Mints the scratch database an import replays its dump into. Injected so
    // the transfer never names a concrete SQL engine (Dependency Inversion;
    // Abstract Factory as a function).
-   using DatabaseFactory = std::function<std::unique_ptr<anka::Core::Database::IDatabase>(void)>;
+   using DatabaseFactory = std::function<std::unique_ptr<anka::Core::Database::IDatabase>()>;
+
+   // Reports whether an imported path exists on this machine. Injectable so
+   // the merge policy is deterministic without touching the real file system.
+   using TransferFileProbe = std::function<bool(const std::wstring& filePath)>;
 
    /*
    *
@@ -59,7 +64,9 @@ namespace talay::Library::Transfer
    {
       public:
 
-         OLibraryTransfer(IImageLibrary& library, DatabaseFactory makeDatabase);
+         OLibraryTransfer(IImageLibrary& library,
+                          DatabaseFactory makeDatabase,
+                          TransferFileProbe fileProbe = {});
 
          OLibraryTransfer(const OLibraryTransfer& transfer) = delete;
          OLibraryTransfer(OLibraryTransfer&& transfer) noexcept = delete;
